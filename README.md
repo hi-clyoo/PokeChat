@@ -21,6 +21,31 @@
 | 💬 **对话面板** | IM 式：左 AI 回复（含处理结论）、右用户消息；直接发消息；自动滚动到最新 |
 | 🖥 **极简后端** | 纯 Python 标准库，`python3 server.py` 即可，无任何依赖 |
 
+## 🧩 Flutter 版本（`flutter/`）
+
+同一套「点选组件 → 写备注 → AI 处理 → 回复」的 Flutter 实现，可直接嵌进任意 Flutter 应用：
+
+```yaml
+dependencies:
+  pokechat:
+    path: path/to/PokeChat/flutter
+```
+
+```dart
+MaterialApp(
+  builder: (context, child) => PokeChatHost(
+    store: PokeStore(dataDir: PokeStore.resolveDefaultDataDir()),
+    child: child!,
+  ),
+  home: HomePage(),
+);
+```
+
+交互与 JS 版一致（悬停虚线高亮、单击选组件、备注浮卡、IM 式对话面板）。
+区别：不经过 `server.py`，反馈直接写 `flutter/data/inbox/*.json`，用
+`python flutter/watch.py` 读走并把 JSON 交给 AI，结论回写 `conclusion` 后面板自动显示。
+详见 [flutter/README.md](flutter/README.md)，示例：`cd flutter/example && flutter run -d windows`。
+
 ## 📦 安装指引
 
 ### 方式一：script 引入（推荐，零依赖零构建）

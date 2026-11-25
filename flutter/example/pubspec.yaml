@@ -1,0 +1,22 @@
+name: pokechat_example
+description: pokechat Flutter 版示例：演示组件点选反馈浮窗。
+publish_to: 'none'
+version: 0.1.0
+
+environment:
+  sdk: ">=3.0.0"
+  flutter: ">=3.10.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  pokechat:
+    path: ../
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^4.0.0
+
+flutter:
+  uses-material-design: true

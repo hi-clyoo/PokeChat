@@ -1,0 +1,19 @@
+name: pokechat
+description: 组件点选反馈浮窗：点选 Flutter 界面元素、写备注、落到本地收件箱，由 AI 监控脚本读走处理并回写结论。
+version: 0.1.0
+publish_to: 'none'
+
+environment:
+  sdk: ">=3.0.0"
+  flutter: ">=3.10.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: false
