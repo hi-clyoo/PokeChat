@@ -1,0 +1,17 @@
+[package]
+name = "pokechat"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "PokeChat component feedback: entry model, file queue and component registry"
+repository = "https://github.com/hi-clyoo/PokeChat"
+readme = "README.md"
+keywords = ["feedback", "devtools", "ui", "queue"]
+categories = ["development-tools"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lib]
+path = "src/lib.rs"
