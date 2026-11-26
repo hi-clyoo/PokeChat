@@ -1,0 +1,52 @@
+[package]
+name = "pokechat-webview"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT"
+description = "PoC: wry/WebView2 child webview layered over a winit (and optionally egui) host window"
+
+[dependencies]
+wry = "0.58.1"
+winit = { version = "0.30.13", features = ["rwh_06"] }
+serde_json = "1"
+# The repo's native core crate (queue/registry/Bounds): used by the real-UI demo for
+# per-frame pick registration and hit-testing. Path dep, the `rust/` crate is unchanged.
+pokechat = { path = "..", optional = true }
+
+# Optional egui host integration: eframe paints the host window with wgpu while
+# the wry child webview floats above it as a real Win32 child window.
+# `default-features = false` + just wgpu/default_fonts keeps the dependency set
+# small; winit's default features come from our direct `winit` dependency above.
+eframe = { version = "0.36.2", optional = true, default-features = false, features = [
+    "default_fonts",
+    "wgpu",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[features]
+default = []
+egui-host = ["dep:eframe", "dep:pokechat"]
+
+[[bin]]
+name = "pokechat-webview-poc"
+path = "src/main.rs"
+
+[[bin]]
+name = "pokechat-webview-egui-poc"
+path = "src/bin/egui_host.rs"
+required-features = ["egui-host"]
+
+# P1: real `pokechat.js` UI (served from the running pokechat.py) inside the wry child webview,
+# over an egui/wgpu host with native pick registration + host-side submit/reply.
+[[bin]]
+name = "pokechat-webview-real-ui"
+path = "src/bin/real_ui.rs"
+required-features = ["egui-host"]

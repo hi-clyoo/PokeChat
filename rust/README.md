@@ -55,15 +55,37 @@ if let Some(target) = registry.pick(pointer.x, pointer.y) {
 }
 ```
 
+## WebView 容器 PoC（`pokechat-webview/`，已验证）
+
+2026-11-26 的方向调整：**UI 统一为一份 JS 实现**（根目录 `pokechat.js`），Rust 宿主不再自己画界面，
+而是用 `wry`（Windows = WebView2）子窗口承载 JS UI + 复用本 crate 的 `Registry` 做原生拾取。
+
+PoC crate [`pokechat-webview/`](pokechat-webview/README.md) 已实测通过：
+
+- `wry 0.58.1` + `winit 0.30` 宿主，以及可选的 `eframe/egui-wgpu 0.36` 宿主
+- 自检各 **9/9 PASS**：子窗口 z-order（系统保证）、输入整块归 WebView、`set_bounds` 精确跟随、
+  JS↔Rust 双向 IPC、宿主事件循环不阻塞、DPI（96/100%）一致性
+- 截图证据：[pokechat-webview/docs/egui-host-window.png](pokechat-webview/docs/egui-host-window.png)
+
+**边界**：真实鼠标点击未注入（用同一 JS handler 的程序化点击验证）；高 DPI / 多显示器 /
+多 WebView 并发 / 透明 WebView 未验证。下一步是把 PoC 抽成 `PokeOverlay` 胶囊，
+并把桥协议切到 `docs/upgrade-plan.md` §3.3 的 NDJSON 协议。
+
+> 它 **不影响** 本 crate：`rust/Cargo.toml` 未改动，`cd rust && cargo test` 仍是 9 单元 + 4 集成全过。
+
 ## 现状
 
 - ✅ `model`（条目与 JSON）、`store`（文件队列）、`registry`（命中测试）、单元与集成测试。
-- ⏳ egui 浮窗外壳与拾取覆盖层：目前在参考宿主（Artilume Studio · `crates/lg-ui/src/poke_ui.rs`）
-  里实现，稳定后再抽到本目录，让宿主只依赖本 crate。
+- ✅ WebView 容器可行性（`pokechat-webview` PoC，见上）。
+- ⏳ 抽 `PokeOverlay` 胶囊 + 接真实 `pokechat.js`（JS 单源 UI 的 Rust 端）。
 
 ## 构建 / 测试
 
 ```bash
 cd rust
 cargo test
+
+# WebView 容器 PoC（独立 crate，联网拉 wry 依赖）
+cargo check --manifest-path pokechat-webview/Cargo.toml
+cargo run  --manifest-path pokechat-webview/Cargo.toml --bin pokechat-webview-poc -- --self-test
 ```
