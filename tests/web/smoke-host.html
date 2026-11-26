@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>pokechat smoke: host 模式</title>
+</head>
+<body>
+  <div id="app">宿主内容</div>
+  <pre id="result">pending</pre>
+  <script src="../../pokechat.js"></script>
+  <script>
+  (function () {
+    var result = { page: "host", errors: [], sent: [] };
+    window.onerror = function (msg) { result.errors.push(String(msg)); };
+    // 模拟 WebView 宿主：在 init 之前注入 bridge
+    window.pokechatBridge = {
+      send: function (msg) { result.sent.push(msg); }
+    };
+    PokeChat.init();
+    setTimeout(function () {
+      var state = PokeChat.state();
+      result.mode = state.mode;
+      result.readyCount = result.sent.filter(function (m) { return m.type === "ui.ready"; }).length;
+      // 宿主模式：JS 不响应 Ctrl+F（快捷键由宿主负责，否则两边互相抵消）
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "f", ctrlKey: true, bubbles: true }));
+      result.jsSentPickStartOnShortcut = result.sent.some(function (m) { return m.type === "pick.start"; });
+      // 宿主原生拾取完成 → 回传选中组件
+      PokeChat.receive({
+        type: "pick.selected",
+        payload: { selector: "button.primary", name: "保存", text: "保存", path: "/host/page", rect: [10, 20, 30, 40] }
+      });
+      setTimeout(function () {
+        var note = document.querySelector("[data-pokechat='note']");
+        result.noteVisible = !!(note && !note.classList.contains("hidden"));
+        result.noteSelector = (document.querySelector("[data-pc-sel]") || {}).textContent || "";
+        result.notePath = (document.querySelector("[data-pc-path]") || {}).textContent || "";
+        var ta = document.querySelector("[data-pc-note]");
+        ta.value = "改成红色";
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+        var send = document.querySelector("[data-pc-sendnow]");
+        result.sendEnabledAfterInput = !!(send && !send.disabled);
+        if (send) send.click();
+        setTimeout(function () {
+          var submits = result.sent.filter(function (m) { return m.type === "submit"; });
+          result.submitCount = submits.length;
+          result.submitItem = submits.length ? submits[0].items[0] : null;
+          result.rects = result.sent.filter(function (m) { return m.type === "ui.rect"; })
+            .map(function (m) { return m.surface + ":" + (m.visible ? "on" : "off"); });
+          result.pass = result.mode === "host" && result.readyCount >= 1 &&
+            result.jsSentPickStartOnShortcut === false &&
+            result.noteVisible && result.noteSelector === "button.primary" &&
+            result.notePath === "/host/page" && result.sendEnabledAfterInput &&
+            result.submitCount === 1 && result.errors.length === 0;
+          document.getElementById("result").textContent = JSON.stringify(result);
+        }, 150);
+      }, 150);
+    }, 400);
+  })();
+  </script>
+</body>
+</html>

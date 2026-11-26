@@ -1,0 +1,68 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>pokechat smoke: surface 模式（单容器 WebView 承载原版 UI）</title>
+</head>
+<body>
+  <div id="app">宿主内容</div>
+  <pre id="result">pending</pre>
+  <script src="../../pokechat.js"></script>
+  <script>
+  (function () {
+    var result = { page: "surface", errors: [], sent: [], rects: [] };
+    window.onerror = function (msg) { result.errors.push(String(msg)); };
+    window.pokechatBridge = {
+      send: function (msg) {
+        result.sent.push(msg);
+        if (msg.type === "ui.rect") result.rects.push(msg);
+      }
+    };
+    PokeChat.init();
+    setTimeout(function () {
+      // 宿主下发窗口尺寸 → JS 应切 surface 模式，只报一个可见 surface（宿主窗口坐标）
+      PokeChat.receive({ type: "config", payload: { viewport: [1280, 800], devicePixelRatio: 1, directSend: true } });
+      setTimeout(function () {
+        function lastRect(surface) {
+          for (var i = result.rects.length - 1; i >= 0; i--) {
+            if (result.rects[i].surface === surface) return result.rects[i];
+          }
+          return null;
+        }
+        var lr = lastRect("launcher");
+        result.launcher = lr ? { visible: lr.visible, rect: lr.rect } : null;
+        // 模拟宿主原生拾取回传 → 应弹备注卡（切 note 容器）
+        PokeChat.receive({
+          type: "pick.selected",
+          payload: { selector: "button.primary", name: "保存", text: "保存", route: "/demo", rect: [1, 2, 3, 4] }
+        });
+        setTimeout(function () {
+          var nr = lastRect("note");
+          result.note = nr ? { visible: nr.visible, rect: nr.rect } : null;
+          var noteEl = document.querySelector("[data-pokechat='note']");
+          var wrap = document.querySelector("[data-pokechat]");
+          result.noteDomVisible = !!(noteEl && !noteEl.classList.contains("hidden"));
+          result.launcherDomHidden = !!(wrap && wrap.style.display === "none");
+          // 点取消 → 应回 launcher 容器
+          var cancel = noteEl && noteEl.querySelector("[data-pc-cancel]");
+          if (cancel) cancel.click();
+          setTimeout(function () {
+            var lr2 = lastRect("launcher");
+            result.backToLauncher = !!(lr2 && lr2.visible);
+            result.pass = result.errors.length === 0 &&
+              result.launcher && result.launcher.visible &&
+              Math.round(result.launcher.rect[0]) === 16 &&
+              Math.round(result.launcher.rect[1]) === 680 &&
+              Math.round(result.launcher.rect[2]) === 164 &&
+              result.note && result.note.visible &&
+              Math.round(result.note.rect[2]) === 672 &&
+              result.noteDomVisible && result.launcherDomHidden && result.backToLauncher;
+            document.getElementById("result").textContent = JSON.stringify(result);
+          }, 150);
+        }, 150);
+      }, 250);
+    }, 350);
+  })();
+  </script>
+</body>
+</html>

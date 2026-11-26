@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>pokechat smoke: attachHost 宿主入口（Rust/Flutter 标准接入方式）</title>
+</head>
+<body>
+  <div id="app">宿主内容</div>
+  <pre id="result">pending</pre>
+  <script src="../../pokechat.js"></script>
+  <script>
+  (function () {
+    var result = { page: "attach-host", errors: [], sent: [], rects: [] };
+    window.onerror = function (msg) { result.errors.push(String(msg)); };
+    // 不使用 window.pokechatBridge，而是像原生宿主一样在页面加载后调 attachHost
+    var bridge = {
+      send: function (msg) {
+        result.sent.push(msg);
+        if (msg.type === "ui.rect") result.rects.push(msg);
+      }
+    };
+    PokeChat.attachHost(bridge);
+    setTimeout(function () {
+      var state = PokeChat.state();
+      result.mode = state.mode;
+      // 关键回归：attachHost 不应把默认 apiPrefix 当成 HTTP 后端
+      result.hasBackend = state.hasBackend;
+      // 宿主下发窗口尺寸 → surface 模式
+      PokeChat.receive({ type: "config", payload: { viewport: [1280, 800], devicePixelRatio: 1, directSend: true } });
+      setTimeout(function () {
+        function lastRect(surface) {
+          for (var i = result.rects.length - 1; i >= 0; i--) {
+            if (result.rects[i].surface === surface) return result.rects[i];
+          }
+          return null;
+        }
+        var lr = lastRect("launcher");
+        result.launcherVisible = !!(lr && lr.visible);
+        PokeChat.receive({
+          type: "pick.selected",
+          payload: { selector: "button.primary", name: "保存", text: "保存", route: "/attach", rect: [1, 2, 3, 4] }
+        });
+        setTimeout(function () {
+          var ta = document.querySelector("[data-pc-note]");
+          ta.value = "attachHost 提交测试";
+          ta.dispatchEvent(new Event("input", { bubbles: true }));
+          document.querySelector("[data-pc-sendnow]").click();
+          setTimeout(function () {
+            var submits = result.sent.filter(function (m) { return m.type === "submit"; });
+            result.submitCount = submits.length;
+            result.submitNote = submits.length ? submits[0].items[0].note : "";
+            result.pass = result.errors.length === 0 &&
+              result.mode === "host" &&
+              result.hasBackend === false &&
+              result.launcherVisible &&
+              result.submitCount === 1 &&
+              result.submitNote === "attachHost 提交测试";
+            document.getElementById("result").textContent = JSON.stringify(result);
+          }, 200);
+        }, 150);
+      }, 250);
+    }, 300);
+  })();
+  </script>
+</body>
+</html>

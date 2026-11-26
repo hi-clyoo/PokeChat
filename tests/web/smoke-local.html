@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>pokechat smoke: 本地模式（DOM 拾取）</title>
+</head>
+<body>
+  <div id="app">宿主内容</div>
+  <pre id="result">pending</pre>
+  <script src="../../pokechat.js"></script>
+  <script>
+  (function () {
+    var result = { page: "local", errors: [] };
+    window.onerror = function (msg) { result.errors.push(String(msg)); };
+    // 无 bridge、无后端：init() 应自动探测失败 → 本地模式（坑 A 回归）
+    // URL 带 ?autodetect=0：冒烟测试专用，强制本地模式，避免连到外部正在运行的 daemon
+    PokeChat.init();
+    setTimeout(function () {
+      var state = PokeChat.state();
+      result.mode = state.mode;
+      result.hasBackend = state.hasBackend;
+      var chip = document.querySelector("[data-pc-connect]");
+      result.chipVisible = !!(chip && !chip.classList.contains("hidden"));
+      // DOM 拾取：点 🎯 → 点元素 → 备注卡 → 发送（应落 localStorage 队列）
+      document.querySelector("[data-pc-pickbtn]").click();
+      var app = document.getElementById("app");
+      app.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      setTimeout(function () {
+        var note = document.querySelector("[data-pokechat='note']");
+        result.noteVisible = !!(note && !note.classList.contains("hidden"));
+        var ta = document.querySelector("[data-pc-note]");
+        ta.value = "本地待发送备注";
+        ta.dispatchEvent(new Event("input", { bubbles: true }));
+        document.querySelector("[data-pc-sendnow]").click();
+        setTimeout(function () {
+          var saved = null;
+          try { saved = JSON.parse(localStorage.getItem("pokechat-queue") || "[]"); } catch (e) {}
+          result.queue = PokeChat.state().queue;
+          result.savedCount = saved ? saved.length : -1;
+          result.pass = result.mode === "browser" && result.hasBackend === false &&
+            result.chipVisible && result.noteVisible &&
+            result.queue === 1 && result.savedCount === 1 && result.errors.length === 0;
+          document.getElementById("result").textContent = JSON.stringify(result);
+        }, 150);
+      }, 150);
+    }, 2600);
+  })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>pokechat smoke: 生产域名 dev-only</title>
+</head>
+<body>
+  <div id="app">宿主内容</div>
+  <pre id="result">pending</pre>
+  <script src="../../pokechat.js"></script>
+  <script>
+  (function () {
+    var result = { page: "prod", errors: [] };
+    window.onerror = function (msg) { result.errors.push(String(msg)); };
+    // 本页通过 chrome --host-resolver-rules 映射到非 localhost 域名：
+    // 默认 init() 不应挂载 UI；随后 init({enabled:true}) 应能显式开启。
+    PokeChat.init();
+    setTimeout(function () {
+      result.mountedOnProd = document.querySelectorAll("[data-pokechat]").length;
+      PokeChat.init({ enabled: true });
+      setTimeout(function () {
+        result.mountedAfterForce = document.querySelectorAll("[data-pokechat]").length;
+        result.pass = result.mountedOnProd === 0 && result.mountedAfterForce > 0 &&
+          result.errors.length === 0;
+        document.getElementById("result").textContent = JSON.stringify(result);
+      }, 300);
+    }, 500);
+  })();
+  </script>
+</body>
+</html>
