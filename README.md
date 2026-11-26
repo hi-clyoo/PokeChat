@@ -8,6 +8,10 @@
 [![Language: JavaScript](https://img.shields.io/badge/language-JavaScript-yellowgreen)]()
 [![Python](https://img.shields.io/badge/server-Python%20stdlib-blue)]()
 
+> 同一套流程、**同一份 UI**：**浏览器版**（本目录，`pokechat.js` + `pokechat.py`）·
+> **Flutter 版**（[`flutter/`](flutter/)，WebView 容器承载同一份 JS UI，Windows PoC 已验证）·
+> **Rust 版**（[`rust/`](rust/)，核心库 + `wry` WebView 容器 PoC 已验证）。
+
 ---
 
 ## ✨ 功能
@@ -19,11 +23,13 @@
 | 🚀 **即时发送** | 默认不走待发送队列，点发送就提交；`directSend:false` 可恢复旧的「加入队列 → 批量发送」模式 |
 | 📋 **反馈队列** | `directSend:false` 时启用，localStorage 持久化（刷新不丢），批量发送 |
 | 💬 **对话面板** | IM 式：左 AI 回复（含处理结论）、右用户消息；直接发消息；自动滚动到最新 |
-| 🖥 **极简后端** | 纯 Python 标准库，`python3 server.py` 即可，无任何依赖 |
+| 🖥 **极简控制面** | 纯 Python 标准库，`python pokechat.py up` 即可，无任何依赖 |
 
-## 🧩 Flutter 版本（`flutter/`）
+## 🧩 Flutter 版本（`flutter/`）—— UI 单源，WebView 容器已 PoC 通过
 
-同一套「点选组件 → 写备注 → AI 处理 → 回复」的 Flutter 实现，可直接嵌进任意 Flutter 应用：
+方向（已拍板）：Flutter **不再维护自己的 UI**，用 WebView 承载同一份 `pokechat.js`；
+Flutter 只做 WebView 容器 + 原生拾取 + 桥。当前 Windows 容器已实测跑通（详见
+[docs/integration-flutter.md](docs/integration-flutter.md)）。
 
 ```yaml
 dependencies:
@@ -33,7 +39,11 @@ dependencies:
 
 ```dart
 MaterialApp(
-  builder: (context, child) => PokeChatHost(
+  builder: (context, child) => PokeOverlay.shared(
+    // 原版 pokechat.js UI（由 python pokechat.py up 提供；不自动 init，等宿主 attachHost）
+    port: PokeWindowsWebViewPort(
+      page: PokeUrlPage(Uri.parse('http://127.0.0.1:8123/embed.html')),
+    ),
     store: PokeStore(dataDir: PokeStore.resolveDefaultDataDir()),
     child: child!,
   ),
@@ -41,10 +51,76 @@ MaterialApp(
 );
 ```
 
-交互与 JS 版一致（悬停虚线高亮、单击选组件、备注浮卡、IM 式对话面板）。
-区别：不经过 `server.py`，反馈直接写 `flutter/data/inbox/*.json`，用
-`python flutter/watch.py` 读走并把 JSON 交给 AI，结论回写 `conclusion` 后面板自动显示。
-详见 [flutter/README.md](flutter/README.md)，示例：`cd flutter/example && flutter run -d windows`。
+- **WebView UI = 原版 `pokechat.js`**（surface 模式：容器里只渲染当前面板、按宿主窗口算坐标），
+  Flutter 不再重写 UI；连不上控制面时 example 自动退回内联 PoC UI。
+- 验证图：[launcher](docs/p0-flutter-real-js-launcher.png) / [备注卡](docs/p0-flutter-real-js-note.png)。
+
+- **数据目录已对齐（修坑 C）**：显式 > `POKECHAT_DIR` > 向上找 `.pokechat.json` 的 `dataDir` >
+  旧 `devtools/pokechat` 布局 > 本仓库 `flutter/watch.py` 标记 > `<cwd>/.pokechat`；
+  `python flutter/watch.py --dir` 与 Dart 侧同一顺序。
+- **Windows 实测**：`webview_flutter_windows 1.3.1`（WebView2 离屏合成），
+  `flutter build windows --debug` 成功并冒烟拉起 WebView2；`flutter analyze` 0 issue、**30 条测试全过**。
+- **dev-only**：`PokeOverlay.defaultEnabled` = `kDebugMode || --dart-define=POKECHAT_ENABLED=true`。
+- **环境要求提高**：Flutter >= 3.47 / Dart SDK ^3.13（`material_ui` 迁移），新增
+  `webview_flutter_windows` 硬依赖（P1 改注入式）。
+- 旧的 `PokeChatHost` 原生 UI 仍是过渡形态，P1 删除（拾取/高亮已抽到
+  `PokeElementPicker` / `PokeHighlightPainter` 与 `PokeOverlay` 共用）。
+- 示例：`cd flutter/example && flutter run -d windows`；测试：`cd flutter && flutter test`。
+
+## 🦀 Rust 版本（`rust/`）
+
+给**原生宿主**（桌面端 / egui 应用等，没有 DOM、用不了浏览器覆盖层）嵌入的 PokeChat 核心库
+`pokechat`：数据与队列语义和 JS 版一致，但只提供数据层——浮窗与拾取覆盖层由宿主自己画。
+
+```toml
+[dependencies]
+pokechat = { path = "path/to/PokeChat/rust" }
+```
+
+```rust
+use pokechat::{Bounds, Feedback, Registry, Store, Target, timestamp_utc};
+
+// 1. 每帧重注册：画到哪个控件就登记哪个（父在前、子在后都没关系，pick 取面积最小者）
+registry.clear();
+registry.register(Target::new(
+    "tool.rect",
+    "左轨 > 矩形",
+    "矩形",
+    Bounds::new(rect.left(), rect.top(), rect.right(), rect.bottom()),
+));
+
+// 2. 反馈模式下点击 → 命中组件 → 生成条目
+if let Some(target) = registry.pick(pointer.x, pointer.y) {
+    let feedback = target.describe(
+        Feedback::new(timestamp_utc(std::time::SystemTime::now()), "design")
+            .with_text("矩形")
+            .with_note("按钮太窄了"),
+    );
+    // 3. 写入收件箱；AI 处理完用 store.complete(file, "已加宽") 收尾
+    store.save_pending(&feedback)?;
+}
+```
+
+- **条目 JSON 与目录协议和 JS / Python 版完全一致**：`data/<ts>.json`（pending）→
+  `data/processing/` → `data/done/` + `conclusion` 字段，所以 `scripts/watch.py`、`pokechat.py`
+  不用改就能直接消费
+- **不含 UI（按新方向：UI 统一为 JS 一份）**：`Registry` 提供每帧可拾取组件表与命中测试
+  （取面积最小的包含点），`Store` 管文件队列；浮窗由 WebView 承载同一份 `pokechat.js`
+- **WebView 容器 PoC 已验证（2026-11-26）**：新 crate
+  [`rust/pokechat-webview`](rust/pokechat-webview/README.md) 实测「原生宿主 + wry/WebView2 子窗口」
+  可行——winit 与 egui/wgpu 两个宿主各 **9/9 自检 PASS**（z-order 成立、输入整块归 WebView、
+  `set_bounds` 精确跟随、双向 IPC、宿主事件循环不阻塞）。
+- **原版 JS UI 已在 Rust 宿主跑通（P1，2026-11-26）**：`pokechat-webview-real-ui` 加载控制面
+  `http://127.0.0.1:8123/embed.html`（surface 模式）→ 原生 `Registry` 拾取 → 原版备注卡 →
+  submit → `reply.sync` → 原版 💬 面板显示回复，**18 项自动化断言 PASS**。
+  截图：[launcher](rust/pokechat-webview/docs/real-js-ui-launcher.png) /
+  [备注卡](rust/pokechat-webview/docs/real-js-ui-note.png) /
+  [对话面板](rust/pokechat-webview/docs/real-js-ui-panel.png)。
+  限制：WebView2 透明背景在 wry 下不生效（用同色底兜底，不是真玻璃）；高 DPI/多显示器未验证。
+- **现状**：`model` / `store` / `registry` 与测试已就绪；Rust 端下一步是把 demo 抽成
+  `PokeOverlay` 胶囊（面板矩形 / IPC / 隐藏显示），宿主只做薄调用。
+
+详见 [rust/README.md](rust/README.md)；`cd rust && cargo test`（13 条测试）。
 
 ## 📦 安装指引
 
@@ -54,65 +130,60 @@ MaterialApp(
 <!-- 放在页面底部 -->
 <script src="pokechat.js"></script>
 <script>
-  PokeChat.init({ endpoint: "http://127.0.0.1:8123" });  // 可选
+  PokeChat.init();  // 零参：自动探测后端（同源 → 127.0.0.1:8123），探不到 = 本地模式
 </script>
 ```
 
+- **零参 `init()`**：自动探测后端；探测成功 = 完整 AI 对话，探测失败 = 本地模式
+  （反馈只记在浏览器里，**不丢内容**，界面上会出现「未连接服务 · 点此连接」引导）
+- 连自定义后端/网关：`PokeChat.init({ endpoint: "http://127.0.0.1:8123" })`
+
 React / Vue 项目同样适用（在 `index.html` 或组件 mount 时引入即可，原生 DOM 实现，不依赖框架）。
 
-### 方式二：后端（可选，需要 AI 回复时）
+### 方式二：后端（可控；HTTP + 收件箱 + 自检 + 配置）
 
 ```bash
-python3 server.py            # 纯标准库，无 pip 依赖，默认 8123 端口
+python pokechat.py init      # 一次性：生成 .pokechat.json / data/ / .pokechat.prompt.md
+python pokechat.py up        # 起服务：http://127.0.0.1:8123（默认不跑任何 AI）
+python pokechat.py doctor    # 自检：配置 / 数据目录 / 服务 / Agent / 客户端是否都就绪
 ```
 
-## 🤖 启动 AI loop（让反馈真正被处理）
+> **端口冲突**：同一台机器可能已有别的 PokeChat 实例（例如其它项目自己的
+> `devtools/pokechat`）占着 8123。我们不会去动别人的进程，换个端口即可：
+> `python pokechat.py up --port 8127`，客户端/宿主用 `POKECHAT_PORT=8127`
+> （Flutter example 与 Rust demo 都支持这个环境变量；Web 端 `init({endpoint})` 指过去）。
+> 端口被占用时 `up` 也会自动向后探测，但**客户端要指向实际端口**。
+>
+> `server.py` 仍然保留并可用，但它是旧后端（缺 `PUT` 编辑接口、不读 `.pokechat.json`）；
+> 新项目请用 `pokechat.py`，接口向后兼容。
 
-PokeChat 前端 + 后端只负责「收集反馈」，**必须有一个 AI agent loop 轮询处理**才会回复：
+## 🤖 启动处理端（AI 由你主动启动）
 
-```text
-┌────────┐  POST /api/feedback  ┌────────┐  轮询 status   ┌──────────────┐
-│ 前端页面 │ ──────────────────→ │ 后端落盘 │ ←───────────── │  AI agent loop │
-│(PokeChat)│                     │ data/*.json│  取 pending    │ (Claude Code等) │
-└────────┘  ←────────────────── └────────┘ ─────────────→  │  处理反馈      │
-              对话面板显示回复    回写 conclusion + 移 done │  改代码/回复    │
-                                                          └──────────────┘
-```
+PokeChat 前端 + 控制面只负责「收集反馈」。**处理端永远由用户主动启动**——
+`pokechat.py up` 默认不探测、不运行任何 AI，反馈安静地躺在收件箱里等你处理。
 
-**方式一：`scripts/watch.py` 事件监听（推荐，零依赖、毫秒级）**
-
-仓库自带一个纯标准库的监听脚本，**发现新反馈就打印一行 JSON 然后退出**：
+**主路径：在你自己的 AI 会话里挂 `watch`**（事件驱动，脚本「退出」= 通知信号）：
 
 ```bash
-python3 scripts/watch.py            # macOS / BSD：kqueue 内核事件（真·事件驱动）
-python scripts\watch.py --poll      # Windows：没有 kqueue，2 秒轮询
-python3 scripts/watch.py --once     # 调试：只报告当前 pending，不改基线
+python pokechat.py watch             # 有新反馈 → 打印 JSON → 退出（会话被唤醒去处理）
+python pokechat.py watch --once      # 调试：只看当前 pending，不推进基线
+python pokechat.py watch --dir data  # 指定收件箱目录
 ```
 
-在 agent 侧**把它当后台任务跑**，用法要点：
+处理流程：打印的 JSON 里带 `path / selector / name / text / note` → 改代码或回答 →
+把 `conclusion` 写回同一条反馈（或 `POST /api/feedback/<id>/conclusion`）→ 面板 10s 内显示。
 
-- 脚本**「退出」本身就是通知信号**——后台任务一结束，系统就提示「有新反馈了」，
-  agent 去读这次输出即可拿到 `file / path / selector / text / note`
-- 所以它**不能循环等第二条**（那样永远不退出、也就永远不会通知）。
-  代价是：**每处理完一条都要重启一次**
-- 启动时先把收件箱里已有的文件记进基线，**历史反馈不会一启动就触发**（要处理存量用 `--once`）
-- 状态基线文件**按项目分开**（存在系统临时目录，路径带仓库名 + 哈希），
-  同一台机器跑多个 checkout 也不会互相污染——详见下方「多项目 / 多工作目录同时使用」
-
-**方式二：Claude Code 循环任务（轮询兜底，每 1 分钟）**
+**可选：让控制面常驻处理**（显式开启才会执行，默认关闭）：
 
 ```bash
-cd PokeChat
-claude --loop --prompt "
-检查 data/*.json（PokeChat 反馈，排除 queue.json 和子目录）：
-1. 有新反馈 → mv data/*.json data/processing/
-2. 读每条（path/selector/text/note）→ 定位组件源码并修改
-3. 处理完 → 移到 data/done/ 并给文件追加 conclusion 字段（完整回复）
-无新反馈则简短确认
-"
+python pokechat.py up --agent auto                          # 探测 claude/codex/dsh
+python pokechat.py up --agent "claude -p --permission-mode acceptEdits"
+python pokechat.py up --agent "python my_agent.py" --dry-run  # 只打印将执行的内容
 ```
 
-> **不启动 loop = 只有收集没有回复**（纯记录模式），这是设计如此——AI 处理不是 PokeChat 内建的。
+> 不启动处理端 = 只有收集没有回复，这是设计如此。`scripts/watch.py` 是旧入口，
+> 语义与 `pokechat.py watch` 相同，仍可继续用。
+
 
 ## 🔄 数据如何交互（数据流）
 
@@ -131,20 +202,27 @@ claude --loop --prompt "
 ## 🚀 快速开始（无需安装）
 
 ```bash
-# 下载本仓库（或直接下载 index.html + pokechat.js 两个文件）
+# 下载本仓库
 git clone https://github.com/hi-clyoo/PokeChat.git
 cd PokeChat
 
-# 方式一：纯前端（零后端）
-open index.html
+# 1) 一次性初始化（生成 .pokechat.json / data/ / prompt 模板）
+python pokechat.py init
 
-# 方式二：配极简后端（AI 回复/多人协作）
-python3 server.py          # http://127.0.0.1:8123
+# 2) 起服务（HTTP + 收件箱；默认不跑任何 AI）
+python pokechat.py up            # http://127.0.0.1:8123
+
+# 3) 在你自己的 AI 会话里启动处理端（事件驱动，脚本退出 = 有新反馈）
+python pokechat.py watch
 ```
 
-打开页面后：左下角 **🎯** → 悬停组件（虚线高亮）→ 点击 → 写备注 → 加入队列 → 发送。
+打开页面后：左下角 **🎯** → 悬停组件（虚线高亮）→ 点击 → 写备注 → 发送。
+零参 `PokeChat.init()` 会自动连上本机服务；连不上 = 本地模式（只记录、不丢内容，界面上有连接引导）。
 
-> 快捷键：**Ctrl+F** 开关选择模式 · **右键** 退出 · **Enter** 加入队列 · **Shift+Enter** 换行
+> 快捷键：**Ctrl+F** 开关选择模式 · **右键** 退出 · **Enter** 发送 · **Shift+Enter** 换行
+>
+> **dev-only（已拍板）**：生产域名默认不挂载；需要在生产调试时加 `?pokechat=1` 或
+> `PokeChat.init({ enabled: true })`。
 
 ## 🔌 接入你自己的项目
 
@@ -153,9 +231,7 @@ python3 server.py          # http://127.0.0.1:8123
 ```html
 <script src="pokechat.js"></script>
 <script>
-  PokeChat.init({
-    endpoint: "http://127.0.0.1:8123",  // 可选：配后端后发送给 AI 并轮询回复
-  });
+  PokeChat.init();  // 零参：自动探测后端；探测不到 = 本地模式
 </script>
 ```
 
@@ -226,46 +302,42 @@ PokeChat 只是消费者之一。接入项目建议遵循：
 
 | 接口 | 方法 | 说明 |
 |---|---|---|
-| `/api/feedback` | POST | `{items:[{path,selector,text,note}]}` 批量提交，落盘 `data/` |
+| `/api/feedback` | POST | `{items:[{path,selector,name,text,note}]}` 批量提交，落盘 `data/` |
 | `/api/feedback/status` | GET | `{pending,processing,done}` 状态（done 条目带 `conclusion` 回复） |
-| `/api/feedback/<ts>/conclusion` | POST | AI 处理端回写结论 `{conclusion:"..."}`，自动移入 `done/`（pending/processing/done 位置均可回写） |
+| `/api/feedback/<id>` | PUT | 更新等待中的反馈（`note` / `editing`），客户端「编辑」依赖此接口 |
+| `/api/feedback/<id>/conclusion` | POST | 处理端回写结论 `{conclusion:"..."}`，自动移入 `done/`（pending/processing/done 位置均可回写） |
+| `/api/feedback/config` | GET | 客户端配置（`client` 段 + 服务信息），零参 init 可读 |
+| `/api/feedback/health` | GET | 健康检查（doctor / 自动探测用） |
 
 ## 🤖 AI 处理端（agent / loop）接入
 
-PokeChat 前端 + 后端负责「收集反馈」；**真正处理反馈的是 AI agent**（可以是 Claude Code、任意 LLM 工作流）。闭环需要三步：
+PokeChat 只负责「收集反馈」；**处理端由用户主动启动**：
 
+**A. 事件监听（推荐）：`python pokechat.py watch`**
+
+放在你自己的 AI 会话里当后台任务：脚本「发现新反馈 → 打印 JSON → 退出」，
+**退出本身就是通知信号**；处理完把结论写回同一条反馈即可。
+旧入口 `scripts/watch.py` 语义相同，仍可用。
+
+**B. 常驻处理（显式开启）：`python pokechat.py up --agent <命令>`**
+
+```bash
+python pokechat.py up --agent auto                              # 探测 claude / codex / dsh
+python pokechat.py up --agent "claude -p --permission-mode acceptEdits"
+python pokechat.py up --agent "python my_agent.py" --dry-run    # 只打印将执行的内容
 ```
-用户提交 → 后端落盘(data/*.json, pending) → AI agent 轮询取到
-→ 处理（改代码/回答问题）→ 回写 conclusion → 前端对话面板显示回复
-```
 
-**方式一：`scripts/watch.py` + Claude Code（推荐，事件驱动、不轮询）**
-
-把仓库自带的 `scripts/watch.py` 当后台任务跑（见上方「启动 AI loop」）——
-**它退出 = 有新反馈**。收到通知后按这个 prompt 处理；若想退回每分钟的
-`/loop 1m` 轮询任务，prompt 相同：
-
-```text
-检查 PokeChat 反馈：ls data/*.json（根目录，不含子目录）。
-如有新反馈：
-1. mkdir -p data/processing && mv data/*.json data/processing/
-2. 读取每条（path/selector/text/note——用户点选的组件 + 备注）
-3. 根据备注定位组件源码并实施修改
-4. 处理完：把文件移到 data/done/，并给该文件追加 conclusion 字段
-   （内容 = 对用户的完整回复，多行原样保存）
-若无新反馈，简短确认即可。
-```
+命令契约：**追加一条渲染好的 prompt 作为最后一个参数执行 → stdout 全文 = conclusion**；
+超时 / 重试 / 日志见 `.pokechat.json` 的 `agent` 段与 `data/agent.log`。
+prompt 模板是 `.pokechat.prompt.md`（可改，含组件路径 / 选择器 / 文案 / 备注 / 截图变量）。
 
 文件状态约定（前端对话面板据此显示）：
 - `data/*.json` = 等待调度（pending）
 - `data/processing/*.json` = 处理中
 - `data/done/*.json` = 已完成（带 `conclusion` = AI 回复全文）
 
-**方式二：任意 AI 服务 / 脚本**
+> 两种都不启动 = 只有收集没有回复，属"记录模式"。
 
-轮询 `GET /api/feedback/status` 取 `pending` → 处理 → `POST /api/feedback/<ts>/conclusion` 回写结论（接口自动把文件移入 `done/`，完成状态流转）。
-
-> 纯前端（不配 endpoint）时没有 AI 处理端，反馈只保存在 localStorage，属于"记录模式"。
 
 ### ⚠️ 多项目 / 多工作目录同时使用（2026-09-14 实测踩坑）
 
@@ -306,37 +378,82 @@ PokeChat 前端 + 后端负责「收集反馈」；**真正处理反馈的是 AI
 |---|---|
 | **UI 显示不对**（弹窗/按钮样式被改） | 项目 CSS 覆盖了 PokeChat 样式。PokeChat 所有类带 `pc-` 前缀且选择器用 `[data-pokechat]` 提升优先级；z-index 用 2147483000（最高层）。若仍被覆盖：检查项目是否有全局 `* { ... }` reset 或 transform/filter 创建了新的层叠上下文 |
 | **快捷键（Ctrl+F / Enter）不生效** | 1) 项目全局 keydown 拦截并 `stopPropagation`——PokeChat 在 document capture 阶段监听，若项目在 window 级拦截可能失效；2) 页面在 **iframe / Web Components Shadow DOM** 内——document 级监听收不到内部事件；3) 焦点在项目自己的输入框时，PokeChat 的 Enter 只对弹窗内输入框生效 |
-| **点击发送 / 直接发送无效** | 1) 未配置 `endpoint` 时是**本地模式**：反馈只写入 localStorage（打开反馈队列可见），不会真的发送——要 AI 处理必须配 endpoint + AI loop；2) 配了 endpoint：检查浏览器控制台 Network 里 POST `/api/feedback` 是否 200（CORS 需服务端允许跨域，本项目 server.py 已带 `Access-Control-Allow-Origin: *`）；3) 按钮被项目 CSS 遮住（z-index 低于项目元素） |
-| **无 AI 回复（一直等待调度）** | **PokeChat 前端只负责收集，处理需要 AI agent loop**（Claude Code 或任意 LLM 工作流轮询 `/api/feedback/status` 处理）——详见下方「AI 处理端接入」。纯前端（无 endpoint）模式下没有 AI，属"记录模式" |
-| **悬浮按钮不显示** | 检查是否在 iframe/shadow DOM 内（PokeChat 注入 `document.body`，iframe 内互不可见）；或项目 `body` 未就绪时调用 `init`（新版已自动等待 DOMContentLoaded） |
+| **点击发送 / 直接发送无效** | 1) 未连接服务：零参 `init()` 会自动探测（同源 → `127.0.0.1:8123`），探不到进**本地模式**——反馈存浏览器、不丢内容，界面上有「未连接服务 · 点此连接」引导；要 AI 处理先 `python pokechat.py up`；2) 已连接：看 Network 里 POST `/api/feedback` 是否 200（CORS 由 `pokechat.py` 放行）；3) 按钮被项目 CSS 遮住（z-index 低于项目元素） |
+| **无 AI 回复（一直等待调度）** | **PokeChat 只负责收集，处理端要你主动启动**：在 AI 会话里 `python pokechat.py watch`（退出 = 通知）；或显式 `python pokechat.py up --agent auto` 常驻处理。见上方「启动处理端」 |
+| **悬浮按钮不显示** | 1) 生产域名 dev-only：默认不挂载，加 `?pokechat=1` 或 `PokeChat.init({enabled:true})`；2) 是否在 iframe/shadow DOM 内（PokeChat 注入 `document.body`，iframe 内互不可见）；3) `body` 未就绪就调用 `init`（新版自动等 DOMContentLoaded） |
 | **多项目时反馈被静默吞掉** | 事件监听脚本的**状态基线文件是全局共用的** → 跨项目同名文件被当成「已见」，watcher 永不触发且**无任何报错**。修：基线文件路径带项目标识。详见上方「多项目 / 多工作目录同时使用」 |
 
 **接入检查清单**：
-1. `PokeChat.init({ endpoint })` 在 DOM 就绪后调用（或直接调，新版自动等待）
-2. 控制台确认无 JS 报错
+1. `PokeChat.init()` 直接调即可（零参自动探测；需要固定后端就用 `init({ endpoint })`）
+2. `python pokechat.py doctor` 全绿：配置 / 数据目录 / 服务 / Agent / 客户端
 3. 点 🎯 进入选择模式 → 悬停出现虚线高亮（**若没有：页面在 iframe/Shadow DOM 内**，需把 PokeChat 脚本也放进该容器）
-4. 点组件弹备注 → Enter 加入队列（**若 Enter 无效：焦点在别处**，点一下输入框内再按）
-5. 配了 endpoint 时点发送 → Network 里应有 POST → 状态变"等待调度"（**若没有 AI loop：一直等待，属正常**）
+4. 点组件弹备注 → 填备注 → Enter 发送（**若 Enter 无效：焦点在别处**，点一下输入框内再按）
+5. 已连接时点发送 → Network 里应有 POST → 状态变"等待调度"（**若没启动处理端：一直等待，属正常**）
 
 ## ⚙️ 配置
 
-| 配置 | 默认 | 说明 |
+配置优先级：**CLI 参数 > 环境变量 > `.pokechat.json` > 默认值**。
+
+### `.pokechat.json`（`python pokechat.py init` 生成）
+
+| 字段 | 默认 | 说明 |
 |---|---|---|
-| `endpoint` | `""` | 后端地址；空 = 本地模式（仅 localStorage 记录） |
-| `directSend` | `true` | 立即发送，不进入待发送队列；传 `false` 恢复队列模式 |
-| `storageKey` | `"pokechat-queue"` | 队列 localStorage key |
+| `dataDir` | `./data` | 收件箱目录（相对配置文件所在目录） |
+| `server.host` / `server.port` | `127.0.0.1` / `8123` | 端口被占用时自动向后探测 |
+| `client.enabled` | `"dev"` | **dev-only（已拍板）**：`dev` / `force` / `off` |
+| `client.directSend` | `true` | 立即发送；`false` 恢复「加入队列 → 批量发送」 |
+| `client.theme` | `"auto"` | 跟随系统明暗；也可固定 `dark` / `light` |
+| `agent.mode` | `"off"` | 默认不跑 AI；`command` / `api` 需显式开启 |
+| `agent.command` | `[]` | `up --agent` 时执行的命令（stdout 全文 = conclusion） |
+| `agent.timeoutSec` / `agent.retries` | `600` / `1` | 单条处理的超时与重试 |
+
+环境变量：`POKECHAT_DIR` / `POKECHAT_PORT` / `POKECHAT_AGENT` / `POKECHAT_AGENT_MODE` /
+`POKECHAT_API_KEY` / `POKECHAT_ENABLED`。
+
+### 客户端 `PokeChat.init()` 选项
+
+| 选项 | 默认 | 说明 |
+|---|---|---|
+| `endpoint` | `""` | 后端地址；不传 = 自动探测（同源 → `127.0.0.1:8123`） |
+| `apiPrefix` | `"/api/feedback"` | 接口前缀（接其他本地后端时改） |
+| `directSend` | `true` | 立即发送 / 队列模式 |
+| `enabled` | `"dev"` | `true` 强制挂载、`false` 关闭；生产临时开启：`?pokechat=1` |
+| `bridge` | — | 原生宿主注入的桥（WebView 模式，见「宿主接入」） |
+
+### 测试与自检
+
+```bash
+python pokechat.py doctor                        # 配置 / 数据目录 / 服务 / Agent / 客户端
+python -m unittest discover -s tests -v          # 控制面单元 + HTTP 集成（21 条）
+python tests/web/run_smoke.py                    # headless Chrome 真实浏览器冒烟
+cargo test --manifest-path rust/Cargo.toml       # Rust 核心库
+cd flutter && flutter test                       # Flutter 包
+```
 
 ## 📦 目录结构
 
 ```
 pokechat/
-├── index.html      # Demo 页（可直接打开）
-├── pokechat.js     # 核心组件（原生 JS，零依赖）
-├── server.py       # 极简后端（纯标准库）
+├── index.html            # Demo 页（由 pokechat.py 服务，也可直接打开）
+├── pokechat.js           # 唯一 UI 实现（原生 JS，零依赖）
+├── pokechat.py           # 控制面：serve / watch / init / doctor / up --agent
+├── server.py             # 旧后端（保留兼容；新项目用 pokechat.py）
+├── .pokechat.json        # 项目配置（不写 = 全默认）
+├── .pokechat.prompt.md   # 处理端 prompt 模板（可改）
 ├── scripts/
-│   └── watch.py    # 反馈队列事件监听（给 AI agent loop 用；纯标准库）
+│   └── watch.py          # 旧监听入口（语义同 pokechat.py watch）
+├── tests/                # Python 单测 + tests/web 浏览器冒烟
+├── docs/                 # 升级设计 + 接入文档
+├── flutter/              # Flutter 版（UI 统一为 JS + WebView，PoC 中）
+│   ├── lib/              # package:pokechat
+│   └── example/          # 可直接 flutter run 的示例
+├── rust/                 # Rust 版（核心库 + pokechat-webview PoC）
+│   ├── src/              # model / store / registry
+│   ├── tests/            # 集成测试
+│   └── pokechat-webview/ # wry WebView 容器 PoC（进行中）
+├── data/                 # 运行时收件箱（pending → processing → done，git 忽略）
 ├── README.md
-└── LICENSE         # MIT
+└── LICENSE               # MIT
 ```
 
 ## 🤝 贡献
