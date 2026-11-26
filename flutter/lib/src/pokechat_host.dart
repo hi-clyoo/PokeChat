@@ -2,11 +2,12 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
-import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart';
 
 import 'poke_models.dart';
+import 'poke_picker.dart';
 import 'poke_store.dart';
 import 'poke_theme.dart';
 
@@ -55,6 +56,9 @@ class PokeChatHostState extends State<PokeChatHost> {
   final GlobalKey _boundaryKey = GlobalKey();
   final GlobalKey _noteKey = GlobalKey();
   final GlobalKey _panelKey = GlobalKey();
+  late final PokeElementPicker _picker = PokeElementPicker(
+    boundaryKey: _boundaryKey,
+  );
   final TextEditingController _note = TextEditingController();
   final TextEditingController _chat = TextEditingController();
   final FocusNode _noteFocus = FocusNode();
@@ -180,156 +184,8 @@ class PokeChatHostState extends State<PokeChatHost> {
   }
 
   /// 命中测试：拿活着的控件树找元素，而不是看截图。
-  PokePick? _pickAt(Offset local) {
-    final root = _boundaryKey.currentContext;
-    final boundary = root?.findRenderObject() as RenderRepaintBoundary?;
-    if (root is! Element || boundary == null) return null;
-    final result = BoxHitTestResult();
-    if (!boundary.hitTest(result, position: local)) return null;
-
-    RenderParagraph? paragraph;
-    RenderBox? smallest;
-    Rect? smallestRect;
-    for (final entry in result.path) {
-      final target = entry.target;
-      if (target is RenderParagraph && paragraph == null) {
-        paragraph = target;
-      }
-      if (target is RenderBox &&
-          target.hasSize &&
-          target.size.width >= 12 &&
-          target.size.height >= 12) {
-        final rect = MatrixUtils.transformRect(
-          target.getTransformTo(boundary),
-          Offset.zero & target.size,
-        );
-        if (smallestRect == null ||
-            rect.width * rect.height <
-                smallestRect.width * smallestRect.height) {
-          smallestRect = rect;
-          smallest = target;
-        }
-      }
-    }
-
-    final hitTarget = paragraph ?? smallest;
-    if (hitTarget == null) return null;
-    final hitElement = _elementFor(root, hitTarget);
-    final chain = _widgetChain(hitElement);
-    final label = _labelOf(paragraph, hitElement) ?? '控件';
-    final rect = _componentRect(hitElement, boundary) ??
-        (paragraph == null
-            ? null
-            : MatrixUtils.transformRect(
-                paragraph.getTransformTo(boundary),
-                Offset.zero & paragraph.size,
-              )) ??
-        smallestRect;
-    if (rect == null) return null;
-    return PokePick(label: label, selector: chain, rect: rect);
-  }
-
-  Element? _elementFor(Element root, RenderObject target) {
-    Element? hit;
-    void visit(Element element) {
-      if (hit != null) return;
-      if (element.renderObject == target) {
-        hit = element;
-        return;
-      }
-      element.visitChildElements(visit);
-    }
-
-    visit(root);
-    return hit;
-  }
-
-  /// 从命中点往上取三段有意义的控件类型，拼成 `Scaffold > Column > TextButton`。
-  String _widgetChain(Element? start) {
-    final names = <String>[];
-    start?.visitAncestorElements((ancestor) {
-      final name = ancestor.widget.runtimeType.toString();
-      if (_interesting(name) && !names.contains(name)) {
-        names.insert(0, name);
-      }
-      return names.length < 3;
-    });
-    if (names.isEmpty) return 'Element';
-    return names.join(' > ');
-  }
-
-  static bool _interesting(String name) {
-    if (name.startsWith('_')) return false;
-    const suffixes = [
-      'Button', 'Tile', 'Card', 'Row', 'Field', 'Switch', 'Chip', 'Text',
-      'List', 'Bar', 'Menu', 'Input', 'Tab', 'Nav', 'Scaffold', 'Container',
-      'Panel', 'Sheet', 'Dialog', 'Icon', 'Avatar', 'Header', 'Footer',
-    ];
-    return suffixes.any(name.endsWith);
-  }
-
-  /// 往上找最近的「组件级」控件；整屏容器不算，免得框住整页。
-  Rect? _componentRect(Element? start, RenderRepaintBoundary boundary) {
-    Rect? rect;
-    final screenArea = boundary.size.width * boundary.size.height;
-    start?.visitAncestorElements((ancestor) {
-      final name = ancestor.widget.runtimeType.toString();
-      if (!_interesting(name)) return true;
-      final object = ancestor.renderObject;
-      if (object is RenderBox && object.hasSize) {
-        final candidate = MatrixUtils.transformRect(
-          object.getTransformTo(boundary),
-          Offset.zero & object.size,
-        );
-        final area = candidate.width * candidate.height;
-        if (area > 0 && area <= screenArea * 0.85) {
-          rect = candidate;
-          return false;
-        }
-      }
-      return true;
-    });
-    return rect;
-  }
-
-  String? _labelOf(RenderParagraph? paragraph, Element? start) {
-    final text = paragraph?.text.toPlainText().trim();
-    if (text != null && text.isNotEmpty && !_looksLikeIconGlyph(text)) {
-      return _shorten(text);
-    }
-    String? semantic;
-    start?.visitAncestorElements((ancestor) {
-      final widget = ancestor.widget;
-      if (widget is Semantics) {
-        final label = widget.properties.label?.trim();
-        if (label != null && label.isNotEmpty) {
-          semantic = label;
-          return false;
-        }
-      }
-      if (widget is Tooltip) {
-        final message = widget.message?.trim();
-        if (message != null && message.isNotEmpty) {
-          semantic = message;
-          return false;
-        }
-      }
-      return true;
-    });
-    return semantic == null ? null : _shorten(semantic!);
-  }
-
-  bool _looksLikeIconGlyph(String text) {
-    final runes = text.runes;
-    if (runes.isEmpty || runes.length > 2) return false;
-    return runes.every((rune) => rune >= 0xE000 && rune <= 0xF8FF);
-  }
-
-  String _shorten(String raw) {
-    final text = raw.replaceAll(RegExp(r'\s+'), ' ').trim();
-    if (text.length <= 40) return text;
-    return '${text.substring(0, 40)}…';
-  }
+  /// 实现抽到 [PokeElementPicker]，与 WebView 容器（PokeOverlay）共用。
+  PokePick? _pickAt(Offset local) => _picker.pickAt(local);
 
   // ------------------------------------------------------------------ 消息
 
@@ -341,8 +197,9 @@ class PokeChatHostState extends State<PokeChatHost> {
   }
 
   Future<Uint8List?> _capture() async {
-    final boundary = _boundaryKey.currentContext?.findRenderObject()
-        as RenderRepaintBoundary?;
+    final boundary =
+        _boundaryKey.currentContext?.findRenderObject()
+            as RenderRepaintBoundary?;
     if (boundary == null) return null;
     try {
       final image = await boundary.toImage(pixelRatio: 1);
@@ -477,7 +334,8 @@ class PokeChatHostState extends State<PokeChatHost> {
     return Overlay(
       initialEntries: [
         OverlayEntry(
-          builder: (_) => RepaintBoundary(key: _boundaryKey, child: widget.child),
+          builder: (_) =>
+              RepaintBoundary(key: _boundaryKey, child: widget.child),
         ),
         OverlayEntry(builder: (_) => _buildForeground(theme)),
       ],
@@ -493,7 +351,12 @@ class PokeChatHostState extends State<PokeChatHost> {
         if (_picking && pick != null)
           _buildHighlight(theme, pick.rect, pick.label, dashed: true),
         if (!_picking && _selected != null && _noteOpen)
-          _buildHighlight(theme, _selected!.rect, _selected!.label, dashed: false),
+          _buildHighlight(
+            theme,
+            _selected!.rect,
+            _selected!.label,
+            dashed: false,
+          ),
         if (_noteOpen) _buildNoteCard(theme),
         if (_panelOpen) _buildPanel(theme),
         if (_toast != null) _buildToast(theme),
@@ -611,7 +474,7 @@ class PokeChatHostState extends State<PokeChatHost> {
       rect: rect,
       child: IgnorePointer(
         child: CustomPaint(
-          painter: _BorderPainter(
+          painter: PokeHighlightPainter(
             color: theme.accent,
             dashed: dashed,
             fill: dashed ? null : theme.accent.withValues(alpha: 0.10),
@@ -677,13 +540,18 @@ class PokeChatHostState extends State<PokeChatHost> {
                   Text('PokeChat', style: theme.title),
                   const SizedBox(width: 6),
                   Container(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 5,
+                      vertical: 1,
+                    ),
                     decoration: BoxDecoration(
                       color: theme.accent.withValues(alpha: 0.15),
                       borderRadius: BorderRadius.circular(4),
                     ),
-                    child: Text('DEV', style: theme.text(9, color: theme.accent)),
+                    child: Text(
+                      'DEV',
+                      style: theme.text(9, color: theme.accent),
+                    ),
                   ),
                   const Spacer(),
                   InkWell(
@@ -756,8 +624,10 @@ class PokeChatHostState extends State<PokeChatHost> {
                   FilledButton(
                     key: const Key('poke-note-send'),
                     onPressed: _busy ? null : _submit,
-                    child: Text(_busy ? '提交中…' : '发送',
-                        style: theme.text(12, color: theme.accentFg)),
+                    child: Text(
+                      _busy ? '提交中…' : '发送',
+                      style: theme.text(12, color: theme.accentFg),
+                    ),
                   ),
                 ],
               ),
@@ -774,18 +644,15 @@ class PokeChatHostState extends State<PokeChatHost> {
       padding: const EdgeInsets.only(bottom: 2),
       child: Row(
         children: [
-          SizedBox(
-            width: 32,
-            child: Text(label, style: theme.caption),
-          ),
+          SizedBox(width: 32, child: Text(label, style: theme.caption)),
           Expanded(
             child: Text(
               value,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: theme.text(11, color: theme.fgMuted).copyWith(
-                fontFamily: theme.monoFamily,
-              ),
+              style: theme
+                  .text(11, color: theme.fgMuted)
+                  .copyWith(fontFamily: theme.monoFamily),
             ),
           ),
         ],
@@ -822,11 +689,18 @@ class PokeChatHostState extends State<PokeChatHost> {
             children: [
               Padding(
                 padding: EdgeInsets.fromLTRB(
-                    theme.space, theme.space * 0.6, theme.space * 0.5, 0),
+                  theme.space,
+                  theme.space * 0.6,
+                  theme.space * 0.5,
+                  0,
+                ),
                 child: Row(
                   children: [
-                    Icon(Icons.chat_bubble_outline,
-                        size: 16, color: theme.accent),
+                    Icon(
+                      Icons.chat_bubble_outline,
+                      size: 16,
+                      color: theme.accent,
+                    ),
                     const SizedBox(width: 6),
                     Text('PokeChat 对话', style: theme.title),
                     const Spacer(),
@@ -842,12 +716,16 @@ class PokeChatHostState extends State<PokeChatHost> {
               Expanded(
                 child: _messages.isEmpty
                     ? Center(
-                        child: Text('还没有反馈，点 🎯 选一个元素试试',
-                            style: theme.bodySmall),
+                        child: Text(
+                          '还没有反馈，点 🎯 选一个元素试试',
+                          style: theme.bodySmall,
+                        ),
                       )
                     : ListView.builder(
                         padding: EdgeInsets.symmetric(
-                            horizontal: theme.space, vertical: 4),
+                          horizontal: theme.space,
+                          vertical: 4,
+                        ),
                         itemCount: _messages.length,
                         itemBuilder: (context, index) =>
                             _buildMessage(theme, _messages[index]),
@@ -867,8 +745,9 @@ class PokeChatHostState extends State<PokeChatHost> {
                         decoration: InputDecoration(
                           isDense: true,
                           hintText: '直接发一句话…',
-                          hintStyle:
-                              theme.bodySmall.copyWith(color: theme.fgMuted),
+                          hintStyle: theme.bodySmall.copyWith(
+                            color: theme.fgMuted,
+                          ),
                           border: InputBorder.none,
                         ),
                         onSubmitted: (_) => _sendChat(),
@@ -1002,42 +881,4 @@ class PokeChatHostState extends State<PokeChatHost> {
       ),
     );
   }
-}
-
-/// 虚线/实线边框 + 可选填充。
-class _BorderPainter extends CustomPainter {
-  _BorderPainter({required this.color, this.dashed = false, this.fill});
-
-  final Color color;
-  final bool dashed;
-  final Color? fill;
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final rect = Offset.zero & size;
-    if (fill != null) {
-      canvas.drawRect(rect, Paint()..color = fill!);
-    }
-    final paint = Paint()
-      ..color = color
-      ..style = PaintingStyle.stroke
-      ..strokeWidth = 1.5;
-    if (!dashed) {
-      canvas.drawRect(rect, paint);
-      return;
-    }
-    final path = Path()..addRect(rect);
-    for (final metric in path.computeMetrics()) {
-      var distance = 0.0;
-      while (distance < metric.length) {
-        final end = math.min(distance + 5, metric.length);
-        canvas.drawPath(metric.extractPath(distance, end), paint);
-        distance = end + 4;
-      }
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant _BorderPainter old) =>
-      old.color != color || old.dashed != dashed || old.fill != fill;
 }

@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pokechat/pokechat.dart';
@@ -41,10 +41,7 @@ class MemoryPokeStorage implements PokeStorage {
   }
 }
 
-Widget appShell({
-  required PokeStorage store,
-  bool enabled = true,
-}) {
+Widget appShell({required PokeStorage store, bool enabled = true}) {
   return MaterialApp(
     home: PokeChatHost(
       store: store,

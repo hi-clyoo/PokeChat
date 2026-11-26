@@ -1,4 +1,4 @@
-import 'package:flutter/material.dart';
+import 'package:material_ui/material_ui.dart';
 
 /// pokechat 自己的配色与尺寸。
 ///
@@ -57,16 +57,17 @@ class PokeTheme {
   );
 
   TextStyle text(double size, {Color? color, FontWeight? weight}) => TextStyle(
-        fontSize: size,
-        color: color ?? fg,
-        fontWeight: weight ?? FontWeight.w400,
-        fontFamily: fontFamily,
-        height: 1.4,
-      );
+    fontSize: size,
+    color: color ?? fg,
+    fontWeight: weight ?? FontWeight.w400,
+    fontFamily: fontFamily,
+    height: 1.4,
+  );
 
   TextStyle get title => text(15, weight: FontWeight.w600);
   TextStyle get body => text(13);
   TextStyle get bodySmall => text(12);
   TextStyle get caption => text(11, color: fgMuted);
-  TextStyle get mono => text(11, color: fgMuted).copyWith(fontFamily: monoFamily);
+  TextStyle get mono =>
+      text(11, color: fgMuted).copyWith(fontFamily: monoFamily);
 }

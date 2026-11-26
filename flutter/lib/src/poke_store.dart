@@ -57,36 +57,121 @@ class PokeStore implements PokeStorage {
   File get threadFile =>
       File('${threadsDir.path}${Platform.pathSeparator}$thread.json');
 
-  /// 解析默认数据目录：显式注入 > `POKECHAT_DIR` > 从当前目录向上找
-  /// `devtools/pokechat/watch.py` > 当前目录下的 `.pokechat`。
-  static Directory resolveDefaultDataDir({String? override}) {
-    if (override != null && override.trim().isNotEmpty) {
-      return Directory(override);
-    }
-    const fromEnv = String.fromEnvironment('POKECHAT_DIR');
-    if (fromEnv.isNotEmpty) return Directory(fromEnv);
-    final env = Platform.environment['POKECHAT_DIR'];
-    if (env != null && env.trim().isNotEmpty) return Directory(env);
+  /// 解析默认数据目录。
+  ///
+  /// 分辨率（优先级从高到低）：
+  /// 1. 显式 [override]；
+  /// 2. `POKECHAT_DIR`：先 `--dart-define`，再进程环境变量；
+  /// 3. 从 [startDir]（默认当前目录）向上最多 8 层找 `.pokechat.json`，
+  ///    读它的 `dataDir`（相对配置文件所在目录解析；缺省 `./data`）；
+  /// 4. 兼容旧布局标记 `devtools/pokechat/watch.py` → `<dir>/devtools/pokechat/data`；
+  /// 5. 本仓库布局标记 `flutter/watch.py` → `<dir>/flutter/data`；
+  /// 6. 回落 `<startDir>/.pokechat`。
+  ///
+  /// [startDir] 主要给测试/宿主用：不传时等价于旧行为（从 `Directory.current`
+  /// 向上找），传了就不依赖进程当前目录。
+  static Directory resolveDefaultDataDir({String? override, String? startDir}) {
+    final explicit = override?.trim();
+    if (explicit != null && explicit.isNotEmpty) return Directory(explicit);
 
-    var dir = Directory.current;
-    for (var depth = 0; depth < 8; depth++) {
-      final marker = File(
-        '${dir.path}${Platform.pathSeparator}devtools'
-        '${Platform.pathSeparator}pokechat${Platform.pathSeparator}watch.py',
+    const compileTimeEnv = String.fromEnvironment('POKECHAT_DIR');
+    final compileTimeDir = compileTimeEnv.trim();
+    if (compileTimeDir.isNotEmpty) return Directory(compileTimeDir);
+
+    final processEnv = Platform.environment['POKECHAT_DIR']?.trim();
+    if (processEnv != null && processEnv.isNotEmpty)
+      return Directory(processEnv);
+
+    final requestedStart = startDir?.trim();
+    final start = Directory(
+      (requestedStart == null || requestedStart.isEmpty)
+          ? Directory.current.path
+          : requestedStart,
+    );
+
+    // 1) 仓库根 .pokechat.json：与 Web / Python 控制面共用同一份配置。
+    final configRoot = _findUpward(start, const ['.pokechat.json']);
+    if (configRoot != null) {
+      final config = File(_join(configRoot.path, const ['.pokechat.json']));
+      final fromConfig = _dataDirFromConfig(config);
+      if (fromConfig != null) return fromConfig;
+    }
+
+    // 2) 旧布局（Artilume Studio）：<root>/devtools/pokechat/watch.py。
+    final legacyRoot = _findUpward(start, const [
+      'devtools',
+      'pokechat',
+      'watch.py',
+    ]);
+    if (legacyRoot != null) {
+      return Directory(
+        _join(legacyRoot.path, const ['devtools', 'pokechat', 'data']),
       );
-      if (marker.existsSync()) {
-        return Directory(
-          '${dir.path}${Platform.pathSeparator}devtools'
-          '${Platform.pathSeparator}pokechat${Platform.pathSeparator}data',
-        );
-      }
+    }
+
+    // 3) 本仓库布局：<root>/flutter/watch.py。
+    final repoRoot = _findUpward(start, const ['flutter', 'watch.py']);
+    if (repoRoot != null) {
+      return Directory(_join(repoRoot.path, const ['flutter', 'data']));
+    }
+
+    // 4) 什么都没有：跟旧行为一致，落到启动目录下的 `.pokechat`。
+    return Directory(_join(start.path, const ['.pokechat']));
+  }
+
+  /// 从 [start] 向上最多 8 层，返回第一个包含 [segments] 相对路径的目录。
+  static Directory? _findUpward(Directory start, List<String> segments) {
+    var dir = start;
+    for (var depth = 0; depth < 8; depth++) {
+      if (File(_join(dir.path, segments)).existsSync()) return dir;
       final parent = dir.parent;
       if (parent.path == dir.path) break;
       dir = parent;
     }
-    return Directory(
-      '${Directory.current.path}${Platform.pathSeparator}.pokechat',
-    );
+    return null;
+  }
+
+  /// 读 `.pokechat.json` 的 `dataDir`（相对配置文件所在目录）；
+  /// 缺省 / 非法 JSON / 非字符串时返回 `null`，交给后面的兼容标记。
+  static Directory? _dataDirFromConfig(File config) {
+    try {
+      // Windows 编辑器可能写出带 BOM 的 UTF-8，Dart 的 jsonDecode 不认 BOM。
+      var content = config.readAsStringSync();
+      if (content.startsWith('\uFEFF')) content = content.substring(1);
+      final raw = jsonDecode(content);
+      if (raw is! Map) return null;
+      final value = raw['dataDir'];
+      if (value is! String || value.trim().isEmpty) {
+        // 配置存在但没写 dataDir：按 §4.1 默认 `./data`（配置文件所在目录）。
+        return Directory(_join(config.parent.path, const ['data']));
+      }
+      final dataDirText = value.trim();
+      if (File(dataDirText).isAbsolute) return Directory(dataDirText);
+      final relative = dataDirText
+          .replaceFirst(RegExp(r'^[.][\\/]'), '')
+          .replaceFirst(RegExp(r'[\\/]+$'), '');
+      if (relative.isEmpty) {
+        return Directory(_join(config.parent.path, const ['data']));
+      }
+      return Directory(
+        _join(config.parent.path, relative.split(RegExp(r'[\\/]'))),
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String _join(String base, List<String> segments) {
+    var path = base;
+    for (final segment in segments) {
+      if (segment.isEmpty) continue;
+      final hasSeparator =
+          path.endsWith(Platform.pathSeparator) || path.endsWith('/');
+      path = hasSeparator
+          ? '$path$segment'
+          : '$path${Platform.pathSeparator}$segment';
+    }
+    return path;
   }
 
   Future<void> ensureDirs() async {
@@ -132,10 +217,7 @@ class PokeStore implements PokeStorage {
     final messages = await loadThread();
     messages.add(stored);
     await _writeThread(messages);
-    return PokeSubmitResult(
-      message: stored,
-      inboxPath: inboxFile.path,
-    );
+    return PokeSubmitResult(message: stored, inboxPath: inboxFile.path);
   }
 
   /// 读取对话记录（按时间排序）。
