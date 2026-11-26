@@ -127,7 +127,7 @@ class Handler(BaseHTTPRequestHandler):
             with open(path, "w", encoding="utf-8") as fh:
                 json.dump({"ts": os.path.basename(path)[:-5],
                            "path": it.get("path", ""), "selector": it.get("selector", ""),
-                           "text": it.get("text", ""), "note": it.get("note", "")},
+                           "name": it.get("name", ""), "text": it.get("text", ""), "note": it.get("note", "")},
                           fh, ensure_ascii=False)
             saved.append(os.path.basename(path)[:-5])
         self._send(200, {"ok": True, "count": len(saved)})

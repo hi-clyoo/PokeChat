@@ -2,8 +2,15 @@
  * 与 Vibe-Astock 项目版 100% 对齐的功能 + 玻璃风 UI
  *
  * 用法：<script src="pokechat.js"></script>
- *       PokeChat.init({ endpoint: "http://127.0.0.1:8123" });  // 可选：配后端后发送给 AI 并轮询回复
- *       PokeChat.init({ endpoint: "http://127.0.0.1:8123", directSend: false });  // 旧的队列模式
+ *       PokeChat.init();                                    // 零参：自动探测后端，探不到 = 本地模式
+ *       PokeChat.init({ endpoint: "http://127.0.0.1:8123" }); // 固定后端
+ *       PokeChat.init({ endpoint: "...", directSend: false }); // 旧的队列模式
+ *       PokeChat.init({ enabled: true });                   // 生产域名强制挂载（默认 dev-only）
+ *
+ * 原生宿主（Flutter / Rust / 任意 WebView 容器）：
+ *       PokeChat.attachHost({ send: function (msg) { ... } });  // send 由宿主提供，把 msg 交给原生
+ *       PokeChat.receive({ type: "pick.selected", payload: {} });  // 宿主 → JS
+ *       宿主模式：UI 仍由本文件绘制，拾取交给原生（详见 docs/integration-web.md）
  *
  * 功能（对齐项目版）：
  *   1. 🎯 选择模式：悬停层级高亮（上级虚线 / 最内层实线）→ 点击 → 备注弹窗
@@ -19,24 +26,62 @@
   "use strict";
 
   var DEFAULT_ENDPOINT = "";
+  var DEFAULT_API_PREFIX = "/api/feedback";
   var QUEUE_KEY = "pokechat-queue";
   var STATUS_KEY = "pokechat-status";
+  var ENDPOINT_KEY = "pokechat-endpoint";
 
-  // API 前缀可配（2026-08-22）：开源 server.py 用 /api/feedback；
-  // 接入 vibe-astock 本地后端（/api/ui-feedback 系）时传 apiPrefix: "/api/ui-feedback"
-  // directSend 默认 true：点发送/Enter 立即 POST，不再进入待发送队列；
-  // 传 directSend:false 可恢复旧的「加入队列 → 批量发送」模式。
-  var cfg = { endpoint: DEFAULT_ENDPOINT, apiPrefix: "/api/feedback", directSend: true };
+  // API 前缀可配：开源 pokechat.py / server.py 用 /api/feedback；
+  // 接入其他本地后端（如 /api/ui-feedback 系）时传 apiPrefix。
+  // directSend 默认 true：点发送/Enter 立即 POST，不再进入待发送队列。
+  // mode: "browser"（默认，DOM 拾取）| "host"（WebView 宿主模式，拾取交给宿主，见 attachHost）
+  // transport: "auto"（有后端走 HTTP，没有则交给宿主）| "http" | "host"
+  var cfg = {
+    endpoint: DEFAULT_ENDPOINT,
+    apiPrefix: DEFAULT_API_PREFIX,
+    directSend: true,
+    mode: "browser",
+    transport: "auto"
+  };
+  // 是否真的配了后端（2026-11-26 修坑 A）：
+  // 旧版 hasBackend() = !!(cfg.endpoint || cfg.apiPrefix) 而 apiPrefix 默认非空 → 恒真，
+  // 结果「不配后端」也会去 POST 同源 /api/feedback → 失败且不落本地。
+  // 现在只有显式配置 / 自动探测成功 / 宿主下发 config 才算有后端，否则老老实实走本地模式。
+  var backend = { configured: false, detected: false, probing: false };
+  var hostBridge = null;      // 宿主注入的 { send: function(msg){} }
+  var hostPicking = false;    // 宿主模式下是否正在原生拾取
+  var hostViewport = null;    // 宿主窗口尺寸 {w,h}（宿主 config 下发；单容器模式用来算宿主坐标）
+  var hostDevicePixelRatio = 1;
+  var surfaceMode = false;    // 宿主单容器模式：容器里只渲染当前 surface（见 setSurface）
+  var activeSurface = "launcher";
+  var SURFACE_ORDER = ["launcher", "note", "panel"];
+  var uiWrap = null;          // 浮窗容器（宿主模式下上报矩形用）
+  var rectTimer = null;
+
   function isDirectSend() { return cfg.directSend !== false; }
+  function isHostMode() { return cfg.mode === "host" || !!hostBridge; }
   // 2026-08-22 修复：去掉多余斜杠——api("/") 曾拼出 /api/ui-feedback/ 尾斜杠 → POST 405 发送失败
   function api(path) {
     var p = (path || "").replace(/^\/+/, "").replace(/\/+$/, "");
     return (cfg.endpoint + cfg.apiPrefix).replace(/\/+$/, "") + (p ? "/" + p : "");
   }
-  // 是否配了后端：endpoint 或 apiPrefix 任一存在即视为后端模式。
-  // ⚠️ 2026-08-22 修复：本地同源接入 endpoint="" 时，旧判断 if (cfg.endpoint) 为空字符串假值，
-  // 导致状态轮询/历史加载/发送全走"本地模式"——用户反馈"没有显示历史的数据"
-  function hasBackend() { return !!(cfg.endpoint || cfg.apiPrefix); }
+  function hasBackend() { return backend.configured; }
+  function setBackend(endpoint, apiPrefix) {
+    cfg.endpoint = endpoint || "";
+    cfg.apiPrefix = apiPrefix || DEFAULT_API_PREFIX;
+    backend.configured = true;
+    backend.detected = true;
+  }
+  function clearBackend() { backend.configured = false; }
+  function loadSavedEndpoint() {
+    try { return localStorage.getItem(ENDPOINT_KEY) || ""; } catch (e) { return ""; }
+  }
+  function saveEndpoint(endpoint) {
+    try {
+      if (endpoint) localStorage.setItem(ENDPOINT_KEY, endpoint);
+      else localStorage.removeItem(ENDPOINT_KEY);
+    } catch (e) {}
+  }
   var queue = [];
   var picking = false;
   var picked = null;
@@ -164,6 +209,15 @@
   function startPicking() {
     if (picking) return;
     picking = true;
+    if (isHostMode()) {
+      // 宿主模式：不做 DOM 拾取（宿主应用不是 DOM），请宿主进入原生拾取态，
+      // 宿主收到 pick.start 后会收起 WebView 并自己画高亮。
+      hostPicking = true;
+      hostSend({ v: 1, type: "pick.start" });
+      if (window.__pcRenderPickIcon) window.__pcRenderPickIcon();
+      toast("拾取中：在应用里点选控件（右键 / Esc 取消）");
+      return;
+    }
     document.body.classList.add("pokechat-picking");
     document.addEventListener("mouseover", onOver, true);
     document.addEventListener("click", onClick, true);
@@ -174,6 +228,13 @@
   function stopPicking() {
     if (!picking) return;
     picking = false;
+    if (isHostMode()) {
+      if (hostPicking) hostSend({ v: 1, type: "pick.cancel" });
+      hostPicking = false;
+      renderFloating();
+      if (window.__pcRenderPickIcon) window.__pcRenderPickIcon();
+      return;
+    }
     document.body.classList.remove("pokechat-picking");
     document.removeEventListener("mouseover", onOver, true);
     document.removeEventListener("click", onClick, true);
@@ -212,6 +273,7 @@
   }
   // 全局 Ctrl+F 启动/退出选择模式（对齐项目版；拦截浏览器查找，2026-08-22）
   document.addEventListener("keydown", function (e) {
+    if (isHostMode()) return;  // 宿主模式：快捷键由宿主负责（否则两边互相抵消）
     if (e.key === "f" && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
       e.preventDefault();
       if (picking) stopPicking(); else startPicking();
@@ -229,6 +291,10 @@
       }
     });
   }
+  function currentPath() {
+    if (picked && (picked.path || picked.route)) return picked.path || picked.route;
+    return location.pathname + location.search;
+  }
   function openNoteDialog(info) {
     picked = info;
     note = "";
@@ -237,7 +303,7 @@
     var editDlg = $("[data-pokechat='edit']");
     if (editDlg) editDlg.classList.add("hidden");
     var m = $("[data-pokechat='note']");
-    $("[data-pc-path]", m).textContent = location.pathname + location.search;
+    $("[data-pc-path]", m).textContent = info.path || info.route || (location.pathname + location.search);
     $("[data-pc-sel]", m).textContent = info.selector;
     // 2026-08-23（1105xx）：弹窗显示组件 data-name（无则隐藏该行）
     var nmEl = $("[data-pc-name]", m);
@@ -247,20 +313,22 @@
     ta.value = "";
     note = "";
     m.classList.remove("hidden");
+    scheduleRects();
     // 打开时同步按钮 disabled（备注为空禁用提交）；按钮集合随 directSend 模式不同
     ["[data-pc-sendnow]", "[data-pc-sendd]", "[data-pc-add]"].forEach(function (sel) {
       var b = $(sel, m);
       if (b) { b.disabled = true; b.style.opacity = ".5"; }
     });
     ta.focus();
+    hostSend({ v: 1, type: "ui.focus", surface: "note" });
   }
-  function closeNoteDialog() { $("[data-pokechat='note']").classList.add("hidden"); picked = null; clearOutline(); }
+  function closeNoteDialog() { $("[data-pokechat='note']").classList.add("hidden"); picked = null; clearOutline(); scheduleRects(); if (surfaceMode) setSurface("launcher"); }
   function addToQueue() {
     // 2026-08-22（143013）：从备注弹窗 DOM 读值，不依赖共享全局 note 变量
     var ta = $("[data-pokechat='note'] [data-pc-note]");
     var v = ta ? (ta.value || "") : (note || "");
     if (!picked || !v.trim()) return;
-    queue.push({ path: location.pathname + location.search, selector: picked.selector, text: picked.text, note: v, name: picked.name, ts: Date.now() });
+    queue.push({ path: currentPath(), selector: picked.selector, text: picked.text, note: v, name: picked.name, image: picked.image || "", ts: Date.now() });
     saveQueue(); renderFloating();
     closeNoteDialog();
     toast("已加入反馈队列（共 " + queue.length + " 条），Ctrl+F 可再次选择");
@@ -270,7 +338,7 @@
     var v = ta ? (ta.value || "") : (note || "");
     if (!picked || !v.trim()) return;
     // directSend：发送成功才关闭弹窗；失败保留输入，避免用户丢内容
-    sendFeedback([{ path: location.pathname + location.search, selector: picked.selector, text: picked.text, note: v, name: picked.name }], {
+    sendFeedback([{ path: currentPath(), selector: picked.selector, text: picked.text, note: v, name: picked.name, image: picked.image || "" }], {
       onSuccess: closeNoteDialog
     });
   }
@@ -282,16 +350,27 @@
         toast("已发送，等待 AI 处理");
         if (cbs.onSuccess) cbs.onSuccess();
       }, function () {
-        // 失败只提示，不落队列、不静默丢内容
-        toast("发送失败，请检查反馈服务");
+        // 修坑 A：发送失败不丢内容——转存本地队列，并提示可稍后重试
+        items.forEach(function (it) { queue.push({ path: it.path, selector: it.selector, text: it.text, note: it.note, name: it.name, image: it.image || "", ts: Date.now(), local: true }); });
+        saveQueue(); renderFloating(); renderConnectHint();
+        toast("发送失败：已存本地队列，检查反馈服务后可重试");
         if (cbs.onError) cbs.onError();
       });
-    } else {
-      items.forEach(function (it) { queue.push({ path: it.path, selector: it.selector, text: it.text, note: it.note, name: it.name, ts: Date.now(), local: true }); });
-      saveQueue(); renderFloating(); toast("本地模式：已记录在 localStorage");
-      if (cbs.onSuccess) cbs.onSuccess();
+      return;
     }
+    if (isHostSubmit()) {
+      // 宿主模式且没有 HTTP 后端：交给宿主落盘（Flutter/Rust 自己的 Store）
+      hostSend({ v: 1, type: "submit", items: items });
+      toast("已发送给宿主，等待处理");
+      if (cbs.onSuccess) cbs.onSuccess();
+      return;
+    }
+    items.forEach(function (it) { queue.push({ path: it.path, selector: it.selector, text: it.text, note: it.note, name: it.name, image: it.image || "", ts: Date.now(), local: true }); });
+    saveQueue(); renderFloating(); renderConnectHint();
+    toast("本地模式：已记录在浏览器（未连接服务）");
+    if (cbs.onSuccess) cbs.onSuccess();
   }
+  function isHostSubmit() { return isHostMode() && !hasBackend(); }
 
   /* ================= 队列编辑 ================= */
   function openEdit(it, readonly) {
@@ -365,14 +444,25 @@
   function clearQueue() { queue = []; saveQueue(); renderFloating(); }
   function sendQueue() {
     if (!queue.length) return;
-    var items = queue.map(function (q) { return { path: q.path, selector: q.selector, text: q.text, note: q.note, name: q.name }; });
+    var items = queue.map(function (q) { return { path: q.path, selector: q.selector, text: q.text, note: q.note, name: q.name, image: q.image || "" }; });
     userScrolledAway = false;  // 2026-08-22：批量发送后自动到底部
     if (hasBackend()) {
-      post(api("/"), { items: items }, function () { queue = []; saveQueue(); renderFloating(); refreshStatus(); toast("已发送 " + items.length + " 条反馈，等待 AI 处理"); }, function () { toast("发送失败，请检查反馈服务"); });
-    } else {
-      toast("本地模式：未配置 endpoint，队列保留在 localStorage");
-      qOpen = false; renderQueueDialog();
+      post(api("/"), { items: items }, function () { queue = []; saveQueue(); renderFloating(); refreshStatus(); toast("已发送 " + items.length + " 条反馈，等待 AI 处理"); }, function () { toast("发送失败：队列已保留，可稍后重试"); });
+      return;
     }
+    if (isHostSubmit()) {
+      hostSend({ v: 1, type: "submit", items: items });
+      queue = [];
+      saveQueue();
+      renderFloating();
+      toast("已发送给宿主，等待处理");
+      qOpen = false;
+      renderQueueDialog();
+      scheduleRects();
+      return;
+    }
+    renderConnectHint();
+    toast("本地模式：未连接服务，队列保留在浏览器");
   }
 
   /* ================= 状态轮询 ================= */
@@ -405,9 +495,11 @@
     queueBtn.innerHTML = "<span data-pc-flabel>" + (isDirectSend() ? "反馈对话" : "反馈队列") + "</span>";  // 2026-08-22：固定 label 节点，渲染只改文本不重建
     queueBtn.style.cssText = "background:var(--pc-primary);color:#fff;border-radius:999px;padding:8px 14px;font-weight:700;font-size:12px;";
     queueBtn.onclick = function () {
+      if (surfaceMode) { setSurface("panel"); return; }
       qOpen = !qOpen;
       if (qOpen) closeAllDialogs("queue");  // 打开对话时关闭其他弹窗（2026-08-22 互斥）
       renderQueueDialog();
+      scheduleRects();
     };
     var qDot = el("span", null);
     qDot.style.cssText = "display:none;width:8px;height:8px;border-radius:50%;background:#fbbf24;box-shadow:0 0 0 0 rgba(251,191,36,.5);animation:pc-ping 1.5s cubic-bezier(0,0,.2,1) infinite;margin-left:4px;";
@@ -433,7 +525,23 @@
     pickBtn.onmouseleave = function () { pickBtn.style.transform = ""; };
     row.appendChild(queueBtn); row.appendChild(pickBtn);
     wrap.appendChild(row);
+
+    // 本地模式引导（坑 A）：没连上服务时显示，点开可填地址连接
+    var connectBtn = el("button", "pc-btn pc-glass hidden", "未连接服务 · 点此连接");
+    connectBtn.setAttribute("data-pc-connect", "");
+    connectBtn.style.cssText = "font-size:11px;padding:4px 10px;border-radius:999px;";
+    connectBtn.onclick = openConnectDialog;
+    wrap.appendChild(connectBtn);
+
     document.body.appendChild(wrap);
+    uiWrap = wrap;
+    window.addEventListener("resize", scheduleRects);
+    if (window.ResizeObserver) {
+      try {
+        var rectObserver = new ResizeObserver(function () { scheduleRects(); });
+        rectObserver.observe(wrap);
+      } catch (e) {}
+    }
     if (!document.getElementById("pc-ping-kf")) {
       var pk = document.createElement("style");
       pk.id = "pc-ping-kf";
@@ -463,6 +571,17 @@
     buildQueueDialog();
     // 滚动智能跟随：「回到底部」按钮（2026-08-22 用户要求）
     setupScrollBtn(document.querySelector("[data-pokechat='queue']"));
+
+    // 宿主模式：备注卡 / 对话面板尺寸变化时上报矩形（宿主据此摆放 WebView）
+    if (window.ResizeObserver) {
+      try {
+        var panelObserver = new ResizeObserver(function () { scheduleRects(); });
+        ["[data-pokechat='note']", "[data-pokechat='queue']"].forEach(function (sel) {
+          var node = document.querySelector(sel);
+          if (node) panelObserver.observe(node);
+        });
+      } catch (e) {}
+    }
   }
 
   function buildNoteDialog() {
@@ -599,7 +718,7 @@
     var d = el("div", "pc-modal hidden");
     d.setAttribute("data-pokechat", "queue");
     d.style.cssText = "position:fixed;inset:0;z-index:2147483000;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:24px;";
-    d.onclick = function (e) { if (e.target === d) { qOpen = false; d.classList.add("hidden"); } };
+    d.onclick = function (e) { if (e.target === d) { qOpen = false; d.classList.add("hidden"); scheduleRects(); if (surfaceMode) setSurface("launcher"); } };
     // 100% 对齐项目版 IM 窗口：glass rounded-2xl h-[75vh] max-w-3xl +
     // 顶部计数 + 左索引（直接/组件分组）+ 右对话（用户右/AI 左）+ 待发送区 + 直接发送
     d.innerHTML =
@@ -629,7 +748,7 @@
       '    </div>' +
       '  </div>' +
       '</div>';
-    $("[data-pc-dlg-close]", d).onclick = function () { qOpen = false; d.classList.add("hidden"); };
+    $("[data-pc-dlg-close]", d).onclick = function () { qOpen = false; d.classList.add("hidden"); scheduleRects(); if (surfaceMode) setSurface("launcher"); };
     $("[data-pc-theme-btn]", d).onclick = function () { openThemeDialog(); };
     $("[data-pc-send]", d).onclick = function () { sendDirectMsg(); };
     $("[data-pc-dmsg]", d).addEventListener("keydown", function (e) { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendDirectMsg(); } });
@@ -945,19 +1064,422 @@
     }, 5000);
   }
 
+  /* ================= 后端自动探测 / 本地模式引导（坑 A） ================= */
+  function probeBackend(endpoint, apiPrefix, timeoutMs) {
+    return new Promise(function (resolve) {
+      var url = (endpoint + (apiPrefix || DEFAULT_API_PREFIX)).replace(/\/+$/, "") + "/status";
+      var done = false;
+      var timer = setTimeout(function () { if (!done) { done = true; resolve(false); } }, timeoutMs || 900);
+      function finish(ok) { if (done) return; done = true; clearTimeout(timer); resolve(ok); }
+      try {
+        fetch(url, { method: "GET" })
+          .then(function (r) { return r.json(); })
+          .then(function (d) { finish(!!(d && d.pending && d.processing && d.done)); })
+          .catch(function () { finish(false); });
+      } catch (e) { finish(false); }
+    });
+  }
+  function autoDetectBackend() {
+    if (backend.probing || backend.detected) return;
+    backend.probing = true;
+    var candidates = [];
+    var saved = loadSavedEndpoint();
+    if (saved) candidates.push({ endpoint: saved.replace(/\/+$/, ""), apiPrefix: DEFAULT_API_PREFIX });
+    candidates.push({ endpoint: "", apiPrefix: DEFAULT_API_PREFIX });            // 同源（被 pokechat.py 服务时）
+    candidates.push({ endpoint: "http://127.0.0.1:8123", apiPrefix: DEFAULT_API_PREFIX });  // 本机默认端口
+    (function next(i) {
+      if (i >= candidates.length) {
+        backend.probing = false;
+        backend.detected = true;
+        renderConnectHint();
+        return;
+      }
+      var candidate = candidates[i];
+      probeBackend(candidate.endpoint, candidate.apiPrefix).then(function (ok) {
+        if (ok) {
+          setBackend(candidate.endpoint, candidate.apiPrefix);
+          backend.probing = false;
+          onBackendReady();
+        } else {
+          next(i + 1);
+        }
+      });
+    })(0);
+  }
+  function onBackendReady() {
+    renderConnectHint();
+    refreshStatus();
+    startTaskPolling();
+  }
+
+  /* ================= 宿主模式（WebView 承载 JS UI，拾取交给原生） ================= */
+  function hostSend(msg) {
+    if (!hostBridge || typeof hostBridge.send !== "function") return false;
+    try { hostBridge.send(msg); return true; } catch (e) { return false; }
+  }
+  function sendRects() {
+    if (!isHostMode() || !hostBridge) return;
+    if (surfaceMode) { sendSurfaceRects(); return; }
+    function rectOf(selector, surface) {
+      var node = selector ? document.querySelector(selector) : uiWrap;
+      if (!node || node.classList.contains("hidden")) {
+        hostSend({ v: 1, type: "ui.rect", surface: surface, rect: [0, 0, 0, 0], visible: false });
+        return;
+      }
+      var r = node.getBoundingClientRect();
+      hostSend({
+        v: 1, type: "ui.rect", surface: surface,
+        rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+        visible: r.width > 0 && r.height > 0
+      });
+    }
+    rectOf(null, "launcher");
+    rectOf("[data-pokechat='note']", "note");
+    rectOf("[data-pokechat='queue']", "panel");
+  }
+  function scheduleRects() {
+    if (!isHostMode()) return;
+    clearTimeout(rectTimer);
+    rectTimer = setTimeout(sendRects, 50);
+  }
+
+  /* ============ 单容器 surface 模式（P1：同一份 pokechat.js 跑在可移动 WebView 里）============ */
+  // 宿主窗口里同一时刻只显示一个 surface；容器 WebView 会被摆到该 surface 的「宿坐标矩形」，
+  // 容器内部只渲染当前 surface（CSS 100% 填充）。这是把原版 UI 复用进单容器 WebView 的关键：
+  // 不依赖 window.innerWidth（容器很小），坐标一律按宿主下发的 viewport 计算。
+  function viewportSize() {
+    if (hostViewport && hostViewport.w && hostViewport.h) return { w: hostViewport.w, h: hostViewport.h };
+    return { w: window.innerWidth || 800, h: window.innerHeight || 600 };
+  }
+  function surfaceRect(surface) {
+    var vp = viewportSize();
+    var W = vp.w, H = vp.h;
+    if (surface === "launcher") {
+      // 与 Web 版一致：左下角、离底 80px
+      return [16, Math.max(0, H - 80 - 40), 164, 40];
+    }
+    if (surface === "note") {
+      var w = Math.min(672, Math.max(320, W - 48));
+      var h = Math.min(460, Math.max(260, H - 48));
+      return [Math.round((W - w) / 2), Math.round((H - h) / 2), w, h];
+    }
+    var pw = Math.min(883, Math.max(320, W - 48));
+    var ph = Math.min(Math.round(H * 0.75), Math.max(260, H - 48));
+    return [Math.round((W - pw) / 2), Math.round((H - ph) / 2), pw, ph];
+  }
+  function ensureSurfaceCss() {
+    if (document.getElementById("pc-surface-css")) return;
+    var style = document.createElement("style");
+    style.id = "pc-surface-css";
+    style.textContent = [
+      "html.pc-surface-mode, html.pc-surface-mode body { margin:0 !important; padding:0 !important;",
+      "  width:100% !important; height:100% !important; overflow:hidden !important; background:transparent !important; }",
+      "html.pc-surface-mode [data-pokechat='note'], html.pc-surface-mode [data-pokechat='queue'] {",
+      "  position:absolute !important; inset:0 !important; background:transparent !important; padding:6px !important;",
+      "  box-sizing:border-box !important; z-index:1 !important; }",
+      "html.pc-surface-mode [data-pokechat='note'] > div, html.pc-surface-mode [data-pokechat='queue'] > div {",
+      "  width:100% !important; max-width:100% !important; height:100% !important; box-sizing:border-box !important;",
+      "  overflow:auto !important; }",
+      "html.pc-surface-mode [data-pokechat='note'] textarea { min-height:96px; }",
+      "html.pc-surface-mode [data-pokechat='edit'], html.pc-surface-mode [data-pokechat='theme'] { display:none !important; }"
+    ].join("\n");
+    document.head.appendChild(style);
+  }
+  function setSurface(surface) {
+    activeSurface = surface;
+    if (!surfaceMode) return;
+    var wrap = document.querySelector("[data-pokechat]");
+    var note = document.querySelector("[data-pokechat='note']");
+    var queue = document.querySelector("[data-pokechat='queue']");
+    if (wrap) wrap.style.display = surface === "launcher" ? "flex" : "none";
+    if (note) note.classList.toggle("hidden", surface !== "note");
+    if (queue) queue.classList.toggle("hidden", surface !== "panel");
+    qOpen = surface === "panel";
+    if (qOpen) renderQueueDialog();
+    if (surface === "note") {
+      var ta = document.querySelector("[data-pc-note]");
+      if (ta) { try { ta.focus(); } catch (e) {} }
+      hostSend({ v: 1, type: "ui.focus", surface: "note" });
+    }
+    scheduleRects();
+  }
+  function enableSurfaceMode() {
+    if (surfaceMode) { setSurface(activeSurface); return; }
+    surfaceMode = true;
+    ensureSurfaceCss();
+    document.documentElement.classList.add("pc-surface-mode");
+    var wrap = document.querySelector("[data-pokechat]");
+    if (wrap) {
+      wrap.style.position = "absolute";
+      wrap.style.left = "0";
+      wrap.style.top = "0";
+      wrap.style.right = "0";
+      wrap.style.bottom = "0";
+      wrap.style.display = "flex";
+      wrap.style.alignItems = "center";
+      wrap.style.justifyContent = "center";
+      wrap.style.padding = "0";
+      wrap.style.zIndex = "1";
+      var taskbar = wrap.querySelector("[data-pokechat='taskbar']");
+      if (taskbar) taskbar.style.display = "none";
+      var connect = wrap.querySelector("[data-pc-connect]");
+      if (connect) connect.style.display = "none";
+    }
+    setSurface("launcher");
+  }
+  function sendSurfaceRects() {
+    SURFACE_ORDER.forEach(function (surface) {
+      var visible = surface === activeSurface;
+      hostSend({
+        v: 1, type: "ui.rect", surface: surface,
+        rect: visible ? surfaceRect(surface) : [0, 0, 0, 0],
+        visible: visible
+      });
+    });
+  }
+  function onHostMessage(raw) {
+    var msg = raw;
+    if (typeof raw === "string") { try { msg = JSON.parse(raw); } catch (e) { return; } }
+    if (!msg || !msg.type) return;
+    if (msg.type === "pick.selected") {
+      var p = msg.payload || {};
+      hostPicking = false;
+      picking = false;
+      if (window.__pcRenderPickIcon) window.__pcRenderPickIcon();
+      openNoteDialog({ selector: p.selector || "", name: p.name || "", text: p.text || "", path: p.route || p.path || "", rect: p.rect, image: p.image || "" });
+      if (surfaceMode) setSurface("note");
+      return;
+    }
+    if (msg.type === "pick.cancel") {
+      hostPicking = false;
+      picking = false;
+      renderFloating();
+      if (window.__pcRenderPickIcon) window.__pcRenderPickIcon();
+      if (surfaceMode) setSurface("launcher");
+      return;
+    }
+    if (msg.type === "config") {
+      var c = msg.payload || {};
+      // 宿主窗口尺寸 / DPR：单容器 WebView 模式下 JS 拿不到宿主窗口大小，
+      // 由宿主下发（Flutter PoC 的 ui.rect 用宿主窗口坐标，见 docs/upgrade-plan.md §13）
+      if (c.viewport) {
+        if (c.viewport.length >= 2) {
+          hostViewport = { w: Number(c.viewport[0]) || 0, h: Number(c.viewport[1]) || 0 };
+        } else if (c.viewport.w && c.viewport.h) {
+          hostViewport = { w: Number(c.viewport.w), h: Number(c.viewport.h) };
+        }
+      }
+      if (c.devicePixelRatio) hostDevicePixelRatio = Number(c.devicePixelRatio) || 1;
+      if (c.directSend !== undefined) cfg.directSend = c.directSend !== false;
+      if (c.endpoint !== undefined || c.apiPrefix !== undefined) {
+        setBackend(c.endpoint, c.apiPrefix);
+        onBackendReady();
+      }
+      // 有宿主窗口尺寸 → 切单容器 surface 模式（原版 UI 在可移动 WebView 里正确布局）
+      if (c.viewport && isHostMode()) enableSurfaceMode();
+      renderFloating();
+      renderConnectHint();
+      return;
+    }
+    if (msg.type === "status" || msg.type === "reply.sync") {
+      var payload = msg.payload || {};
+      // Flutter 宿主回传的是消息数组（PokeMessage JSON + ts/path 别名）：
+      // 有 conclusion 的进 done，其余进 pending
+      if (Array.isArray(payload.items)) {
+        var next = { pending: [], processing: [], done: [] };
+        payload.items.forEach(function (raw) {
+          var rec = Object.assign({}, raw || {});
+          rec.ts = rec.ts || rec.id || "";
+          rec.path = rec.path || rec.route || "";
+          if (rec.conclusion) { next.done.push(rec); } else { next.pending.push(rec); }
+        });
+        status = next;
+        renderQueueDialog();
+        renderFloating();
+        return;
+      }
+      var st = payload.status || (msg.type === "status" ? payload : null);
+      if (st && st.pending && st.processing && st.done) {
+        status = st;
+        renderQueueDialog();
+        renderFloating();
+      }
+      return;
+    }
+  }
+  function setupHostMode() {
+    cfg.mode = "host";
+    hostSend({ v: 1, type: "ui.ready", version: 1 });
+    scheduleRects();
+    renderConnectHint();
+  }
+  function attachHost(bridge) {
+    if (!bridge || typeof bridge.send !== "function") return;
+    hostBridge = bridge;
+    cfg.mode = "host";
+    if (!inited) {
+      // ⚠️ 不要把模块默认的 endpoint/apiPrefix 带进 doInit——那会被 doInit 当成
+      // 「用户显式配了 HTTP 后端」（hasBackend()=true），于是 submit 会 POST 到控制面
+      // 而不是交给宿主（2026-11-26 Rust PoC 验证发现）。宿主想走 HTTP 时会在
+      // config 消息里下发 endpoint，届时再 setBackend。
+      doInit({ bridge: bridge });
+      return;
+    }
+    setupHostMode();
+  }
+
+  /* ================= 本地模式：连接引导弹窗 ================= */
+  function buildConnectDialog() {
+    if (document.querySelector("[data-pokechat='connect']")) return;
+    var m = el("div", "pc-modal hidden");
+    m.setAttribute("data-pokechat", "connect");
+    m.style.cssText = "position:fixed;inset:0;z-index:2147483004;background:rgba(0,0,0,.5);display:flex;align-items:center;justify-content:center;padding:24px;";
+    m.onclick = function (e) { if (e.target === m) { m.classList.add("hidden"); renderConnectHint(); scheduleRects(); } };
+    m.innerHTML =
+      '<div style="width:460px;max-width:94vw;padding:18px;border-radius:16px;' +
+      '  background:linear-gradient(162deg, rgba(255,255,255,.20), rgba(255,255,255,.10));' +
+      '  border:1px solid rgba(255,255,255,.25); color:hsl(222 47% 8%); box-shadow:0 12px 30px rgba(0,0,0,.35);">' +
+      '  <div style="font-weight:700;font-size:14px;margin-bottom:6px;">连接反馈服务</div>' +
+      '  <div style="font-size:12px;line-height:1.6;color:hsl(222 25% 30%);margin-bottom:10px;">' +
+      '    未检测到本地服务。先运行 <code>python pokechat.py up</code>，再点「检测并连接」。' +
+      '    不连接也能用：反馈只记录在浏览器本地。' +
+      '  </div>' +
+      '  <input data-pc-endpoint style="width:100%;box-sizing:border-box;background:rgba(255,255,255,.75);' +
+      '    color:hsl(222 45% 12%);border:1px solid rgba(0,0,0,.15);border-radius:9px;padding:8px 10px;font-size:13px;outline:none;" />' +
+      '  <div data-pc-msg style="font-size:11px;color:hsl(0 60% 35%);min-height:16px;margin:6px 0;"></div>' +
+      '  <div style="display:flex;justify-content:flex-end;gap:8px;">' +
+      '    <button data-pc-local style="background:none;border:none;color:hsl(222 20% 35%);cursor:pointer;padding:6px 12px;font-size:13px;">仅本地使用</button>' +
+      '    <button data-pc-connect-go style="background:var(--pc-primary);color:#fff;font-weight:600;border:none;border-radius:9px;padding:6px 14px;cursor:pointer;font-size:13px;">检测并连接</button>' +
+      '  </div>' +
+      '</div>';
+    var input = $("[data-pc-endpoint]", m);
+    var msgEl = $("[data-pc-msg]", m);
+    $("[data-pc-endpoint]", m).addEventListener("keydown", function (e) {
+      if (e.key === "Enter") $("[data-pc-connect-go]", m).click();
+    });
+    $("[data-pc-local]", m).onclick = function () {
+      m.classList.add("hidden");
+      renderConnectHint();
+      scheduleRects();
+    };
+    $("[data-pc-connect-go]", m).onclick = function () {
+      var endpoint = (input.value || "").trim().replace(/\/+$/, "");
+      if (!endpoint) { msgEl.style.color = "hsl(0 60% 35%)"; msgEl.textContent = "请填写服务地址"; return; }
+      msgEl.style.color = "hsl(222 25% 30%)";
+      msgEl.textContent = "检测中…";
+      probeBackend(endpoint, DEFAULT_API_PREFIX, 1500).then(function (ok) {
+        if (!ok) {
+          msgEl.style.color = "hsl(0 60% 35%)";
+          msgEl.textContent = "连不上：确认 python pokechat.py up 已启动、地址/端口一致";
+          return;
+        }
+        setBackend(endpoint, DEFAULT_API_PREFIX);
+        saveEndpoint(endpoint);
+        m.classList.add("hidden");
+        onBackendReady();
+        toast("已连接反馈服务");
+      });
+    };
+    document.body.appendChild(m);
+  }
+  function openConnectDialog() {
+    buildConnectDialog();
+    var m = document.querySelector("[data-pokechat='connect']");
+    var input = $("[data-pc-endpoint]", m);
+    var saved = loadSavedEndpoint();
+    if (input) input.value = saved || "http://127.0.0.1:8123";
+    m.classList.remove("hidden");
+    scheduleRects();
+  }
+  function renderConnectHint() {
+    var btn = document.querySelector("[data-pc-connect]");
+    if (!btn) return;
+    btn.classList.toggle("hidden", hasBackend() || isHostMode());
+  }
+
   /* ================= 初始化（兼容第三方项目：DOM 未就绪时等待，2026-08-22） ================= */
   var inited = false;  // 2026-08-22（评审优化）：幂等 guard，重复 init 不重复建 UI
+  function isDevHost() {
+    try {
+      if (location.protocol === "file:") return true;
+      var h = location.hostname;
+      return h === "" || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "[::1]";
+    } catch (e) { return true; }
+  }
+  function isForceEnabled() {
+    try {
+      if (localStorage.getItem("pokechat-force") === "1") return true;
+      if (/(?:[?&])pokechat=1(?:&|$)/.test(location.search)) {
+        localStorage.setItem("pokechat-force", "1");
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
   function doInit(config) {
     if (inited) return;
+    var userCfg = config || {};
+    // dev-only（已拍板）：生产域名默认不挂载；宿主模式 / init({enabled:true}) /
+    // ?pokechat=1 / localStorage['pokechat-force']='1' 可显式开启；enabled:"off" 可显式关闭。
+    var hostCapable = !!(userCfg.bridge && typeof userCfg.bridge.send === "function") ||
+      !!(window.pokechatBridge && typeof window.pokechatBridge.send === "function");
+    // enabled 语义：undefined/"dev" = 本地开发才挂；true/"force" = 强制；false/"off" = 关闭
+    var enabledFlag = userCfg.enabled;
+    var allowed;
+    if (enabledFlag === false || enabledFlag === "off") allowed = false;
+    else if (enabledFlag === true || enabledFlag === "force") allowed = true;
+    else if (hostCapable) allowed = true;  // 宿主模式：由宿主自己决定 dev/release
+    else allowed = isForceEnabled() || isDevHost();  // 默认 dev-only
+    if (!allowed) {
+      if (window.console && console.info) {
+        console.info("[pokechat] 生产环境默认不挂载；需要时加 ?pokechat=1 或 PokeChat.init({enabled:true})");
+      }
+      return;  // 不置 inited：之后显式开启仍可 init
+    }
     inited = true;
-    cfg = Object.assign({ endpoint: DEFAULT_ENDPOINT, apiPrefix: "/api/feedback", directSend: true }, config || {});
+    var has = Object.prototype.hasOwnProperty;
+    // 只有显式传了 endpoint / apiPrefix 才算「用户配了后端」；
+    // 无参 init() 不再默认带 apiPrefix（否则 hasBackend 恒真 → 坑 A）
+    var explicitBackend = false;
+    if (has.call(userCfg, "endpoint") || has.call(userCfg, "apiPrefix")) {
+      explicitBackend = !!(userCfg.endpoint || userCfg.apiPrefix);
+    }
+    cfg = Object.assign({
+      endpoint: DEFAULT_ENDPOINT,
+      apiPrefix: DEFAULT_API_PREFIX,
+      directSend: true,
+      mode: "browser",
+      transport: "auto"
+    }, userCfg);
+    backend.configured = explicitBackend;
+    hostBridge = (userCfg.bridge && typeof userCfg.bridge.send === "function")
+      ? userCfg.bridge
+      : (window.pokechatBridge && typeof window.pokechatBridge.send === "function" ? window.pokechatBridge : null);
+    if (hostBridge) cfg.mode = "host";
+
     loadQueue();
     buildUI();
     buildThemeDialog();
     applyTheme(getTheme());  // 2026-08-22：初始化应用 IM 自己的主题（不碰主应用）
     renderFloating();
-    refreshStatus();
-    startTaskPolling();
+    renderConnectHint();
+
+    if (hostBridge) {
+      // 宿主模式：UI 由 JS 画，拾取交给原生；若宿主同时下发了后端地址则照常走 HTTP
+      setupHostMode();
+      if (backend.configured) { refreshStatus(); startTaskPolling(); }
+    } else if (backend.configured) {
+      refreshStatus();
+      startTaskPolling();
+    } else if (/(?:[?&])autodetect=0(?:&|$)/.test(location.search)) {
+      // 调试/测试用：禁用自动探测，强制本地模式（冒烟测试隔离外部后端）
+      backend.detected = true;
+      renderConnectHint();
+    } else {
+      // 零参 init：自动探测（同源 → 127.0.0.1:8123 → 本地存储里保存的地址）
+      autoDetectBackend();
+    }
     setInterval(function () { refreshStatus(); }, 10000);
   }
   global.PokeChat = {
@@ -968,6 +1490,28 @@
         doInit(config);
       }
     },
-    open: function () { qOpen = true; renderQueueDialog(); },
+    open: function () { qOpen = true; renderQueueDialog(); scheduleRects(); },
+    /** 宿主（Flutter/Rust/WebView）接入入口：bridge = { send: function(msg){} } */
+    attachHost: function (bridge) { attachHost(bridge); },
+    /** 宿主 → JS 消息入口：PokeChat.receive({type:"pick.selected", payload:{...}}) */
+    receive: function (msg) { onHostMessage(msg); },
+    /** 运行时连接后端（连接引导弹窗 / 宿主调试用） */
+    connect: function (endpoint) {
+      var value = (endpoint || "").trim().replace(/\/+$/, "");
+      if (!value) return false;
+      setBackend(value, DEFAULT_API_PREFIX);
+      saveEndpoint(value);
+      onBackendReady();
+      return true;
+    },
+    state: function () {
+      return {
+        mode: cfg.mode,
+        hasBackend: hasBackend(),
+        endpoint: cfg.endpoint,
+        apiPrefix: cfg.apiPrefix,
+        queue: queue.length
+      };
+    }
   };
 })(window);

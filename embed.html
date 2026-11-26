@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>PokeChat · host embed</title>
+<style>
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+</style>
+</head>
+<body>
+  <!--
+    原生宿主（Flutter / Rust / 任意 WebView 容器）专用页面：
+    这里**不自动 init**，由宿主在页面加载后注入：
+      window.PokeChat.attachHost({ send: fn });
+    之后宿主用 PokeChat.receive(msg) 下发 config（含 viewport → 切 surface 模式）、
+    pick.selected、reply.sync 等。
+    直接在浏览器打开本页不会出现 UI（那是 demo 页 index.html 的职责）。
+  -->
+  <script src="/pokechat.js"></script>
+</body>
+</html>

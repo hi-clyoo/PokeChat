@@ -17,9 +17,10 @@
 <body>
   <h1>PokeChat <span style="font-size:14px;color:#64748b">组件选择反馈对话 · Demo</span></h1>
   <p class="note">
-    左下角 🎯 进入选择模式（悬停虚线高亮 → 点击组件 → 写备注 → 加入队列）。
+    左下角 🎯 进入选择模式（悬停虚线高亮 → 点击组件 → 写备注 → 发送）。
     Ctrl+F 快捷开关，右键退出。队列/对话持久化在 localStorage，刷新不丢。
-    <br/>未配置后端 = 本地模式（仅记录）；配了 endpoint 后发送给 AI 并轮询回复。
+    <br/>推荐用 <code>python pokechat.py up</code> 起服务后打开本页（会自动连上并显示 AI 回复）；
+    直接双击打开 = 本地模式（只记录，不丢内容）。
   </p>
 
   <div class="row">
@@ -48,9 +49,9 @@
   <!-- 引入 PokeChat（零依赖，直接下载可用） -->
   <script src="pokechat.js"></script>
   <script>
-    PokeChat.init({
-      // endpoint: "http://127.0.0.1:8123",  // 可选：配后端后发送给 AI 并显示回复
-    });
+    // 零参 init：自动探测后端（同源 → 127.0.0.1:8123），探不到 = 本地模式
+    // 需要固定后端：PokeChat.init({ endpoint: "http://127.0.0.1:8123" })
+    PokeChat.init();
   </script>
 </body>
 </html>
