@@ -11,6 +11,9 @@
 > 同一套流程、**同一份 UI**：**浏览器版**（本目录，`pokechat.js` + `pokechat.py`）·
 > **Flutter 版**（[`flutter/`](flutter/)，WebView 容器承载同一份 JS UI，Windows PoC 已验证）·
 > **Rust 版**（[`rust/`](rust/)，核心库 + `wry` WebView 容器 PoC 已验证）。
+>
+> 🤖 **让 AI 接入**：先把仓库交给你的 AI 并让它读 [AGENTS.md](AGENTS.md)；
+> 命令契约用 `python pokechat.py schema --json`，完整用法见下文「给 AI 的快速上手」。
 
 ---
 
@@ -220,7 +223,7 @@ python pokechat.py init
 python pokechat.py up            # http://127.0.0.1:8123
 
 # 3) 在你自己的 AI 会话里启动处理端（事件驱动，脚本退出 = 有新反馈）
-python pokechat.py watch
+python pokechat.py watch --json
 ```
 
 打开页面后：左下角 **🎯** → 悬停组件（虚线高亮）→ 点击 → 写备注 → 发送。
@@ -230,6 +233,65 @@ python pokechat.py watch
 >
 > **dev-only（已拍板）**：生产域名默认不挂载；需要在生产调试时加 `?pokechat=1` 或
 > `PokeChat.init({ enabled: true })`。
+
+## 🤖 给 AI 的快速上手（CLI 即契约，无 MCP）
+
+本仓库**不提供 MCP**：AI 通过 CLI 使用 PokeChat，命令本身按"工具规格"设计
+（参数、输出、错误、退出码都是稳定的）。三份材料按需读：
+
+| 材料 | 用途 |
+|---|---|
+| [AGENTS.md](AGENTS.md) | 最短使用说明；支持该约定的 agent 会自动读取 |
+| `python pokechat.py schema --json` | 机器可读规格：每个命令的参数 / 输出 / 错误码 / 退出码 |
+| [docs/cli-contract.md](docs/cli-contract.md) | 完整契约（由 schema 自动生成，含示例与退出码表） |
+
+### AI 的标准动作
+
+```bash
+python pokechat.py doctor --json      # 1. 自检；ok=false 就按 checks[].hint / next 修
+python pokechat.py watch --json       # 2. 等一条反馈（出现 → NDJSON item → 退出）
+#   3. 按 item 的 path / selector / name / text / note 定位源码并修改（或直接回答）
+#   4. 把 conclusion 写回同一条反馈（编辑 data/<id>.json，或 POST /api/feedback/<id>/conclusion）
+python pokechat.py watch --json       # 5. 处理完重新挂（退出=通知，不要写成死循环）
+```
+
+辅助命令：`watch --once --json`（只读查看 pending）、`watch --timeout 30 --json`（超时返回
+`timedOut`）、`up --once --json`（处理一轮）、`schema --json`（查参数）。
+
+### 契约要点（AI 必读）
+
+| 约定 | 说明 |
+|---|---|
+| `--json` / `POKECHAT_JSON=1` | stdout 只输出 JSON/NDJSON；日志、进度、警告都在 stderr |
+| 错误即数据 | 失败时 stdout 是 `{ok:false, code, message, hint, next, retryable, exitCode}`，按 `next` 自愈 |
+| 退出码 | `0` 成功 · `1` doctor 有 fail · `2` 用法 · `3` 状态 · `4` 配置 · `5` 环境（端口/网络） · `130` 中断 |
+| 不要写死端口 | 8123 可能被同机其它 PokeChat 实例占用；用 `--port` / `POKECHAT_PORT`，以 `up --json` 返回的实际端口为准 |
+| 反馈条目字段 | `file / ts / path / selector / name / text / note / image / conclusion` |
+| 结论回写 | 编辑同一条 JSON 加 `conclusion`，或 `POST /api/feedback/<id>/conclusion`（daemon 在跑时） |
+
+### 直接把这段丢给你的 AI（可选）
+
+```text
+你在本项目负责处理 PokeChat 的组件反馈。
+规则：
+1) 先读 AGENTS.md 与 docs/cli-contract.md，再跑 `python pokechat.py doctor --json`；
+2) 所有命令加 --json，只读 stdout 的 JSON，stderr 的日志不要当数据；
+3) 一次只处理 `python pokechat.py watch --json` 拿到的一条反馈；
+4) 按 path/selector/name/text/note 定位源码并修改（或直接回答），
+   然后把结论写回同一条反馈的 conclusion；
+5) 处理完重新挂 `python pokechat.py watch --json`，不要写死循环；
+6) 不要写死 8123 端口（以 doctor/up --json 返回的实际端口为准）。
+现在开始：先 doctor，然后 watch。
+```
+
+### 常见坑（AI 版）
+
+| 坑 | 正确做法 |
+|---|---|
+| 把 `watch` 当常驻循环 | 它「退出」就是通知信号；每次处理完重新挂 |
+| 解析人类摘要 | `--json` 的 stdout 是纯 JSON/NDJSON；人类摘要只在默认模式出现 |
+| Flutter 版收件箱路径 | 反馈在 `data/inbox/`：用 `python flutter/watch.py` 或 `pokechat.py watch --dir data/inbox --json` |
+| 端口冲突 | 8123 可能被其它项目占用；换 `--port` / `POKECHAT_PORT`，不要 kill 别人的进程 |
 
 ## 🔌 接入你自己的项目
 
@@ -319,6 +381,9 @@ PokeChat 只是消费者之一。接入项目建议遵循：
 ## 🤖 AI 处理端（agent / loop）接入
 
 PokeChat 只负责「收集反馈」；**处理端由用户主动启动**：
+
+> 完整的 AI 使用方式（标准动作、契约要点、可粘贴提示词、AI 版常见坑）见上文
+> 「🤖 给 AI 的快速上手」。
 
 **A. 事件监听（推荐）：`python pokechat.py watch --json`**
 
