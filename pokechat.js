@@ -1175,12 +1175,26 @@
       "html.pc-surface-mode, html.pc-surface-mode body { margin:0 !important; padding:0 !important;",
       "  width:100% !important; height:100% !important; overflow:hidden !important; background:transparent !important; }",
       "html.pc-surface-mode [data-pokechat='note'], html.pc-surface-mode [data-pokechat='queue'] {",
-      "  position:absolute !important; inset:0 !important; background:transparent !important; padding:6px !important;",
+      "  position:absolute !important; inset:0 !important; background:transparent !important; padding:0 !important;",
       "  box-sizing:border-box !important; z-index:1 !important; }",
-      "html.pc-surface-mode [data-pokechat='note'] > div, html.pc-surface-mode [data-pokechat='queue'] > div {",
+      // 弹窗（备注卡）在宿主容器里：**实心不透明 + 贴满容器**。
+      // 宿主 WebView 的背景（Rust/WebView2 不支持透明）不再露出来；
+      // 也避免玻璃半透明导致的"半透明弹窗"观感。
+      "html.pc-surface-mode [data-pokechat='note'] > div {",
       "  width:100% !important; max-width:100% !important; height:100% !important; box-sizing:border-box !important;",
-      "  overflow:auto !important; }",
-      "html.pc-surface-mode [data-pokechat='note'] textarea { min-height:96px; }",
+      "  overflow:auto !important; background:#f6f7fb !important; background-image:none !important;",
+      "  border:1px solid #c9ccd6 !important; border-radius:0 !important; box-shadow:none !important;",
+      "  backdrop-filter:none !important; -webkit-backdrop-filter:none !important; color:hsl(222 47% 8%) !important; }",
+      "html.pc-surface-mode [data-pokechat='note'] [style*='rgba(255,255,255,.55)'] {",
+      "  background:#eceef4 !important; }",
+      "html.pc-surface-mode [data-pokechat='note'] textarea { min-height:96px;",
+      "  background:#ffffff !important; color:hsl(222 45% 12%) !important; }",
+      // 对话面板同理：实心深底、贴满容器，不依赖宿主透明。
+      "html.pc-surface-mode [data-pokechat='queue'] > div {",
+      "  width:100% !important; max-width:100% !important; height:100% !important; box-sizing:border-box !important;",
+      "  overflow:auto !important; background:#0f1524 !important; background-image:none !important;",
+      "  border:1px solid rgba(255,255,255,.16) !important; border-radius:0 !important; box-shadow:none !important;",
+      "  backdrop-filter:none !important; -webkit-backdrop-filter:none !important; }",
       "html.pc-surface-mode [data-pokechat='edit'], html.pc-surface-mode [data-pokechat='theme'] { display:none !important; }"
     ].join("\n");
     document.head.appendChild(style);

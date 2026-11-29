@@ -34,16 +34,23 @@ python pokechat.py up       # http://127.0.0.1:8123（默认不跑 AI）
 ## 3. 启动处理端（你在自己的 AI 会话里做）
 
 ```bash
-python pokechat.py watch      # 新反馈 → 打印 JSON → 退出（退出的提示 = 通知信号）
+python pokechat.py watch --json             # 新反馈 → NDJSON → 退出（退出 = 通知信号）
+python pokechat.py watch --once --json      # 只读：当前 pending，不推进基线
+python pokechat.py watch --timeout 30 --json  # 最多等 30s；超时 {timedOut:true}，方便 agent 循环
 ```
 
 拿到 `file/path/selector/name/text/note` 后改代码或回答，把 `conclusion` 写回同一条反馈
 （或 `POST /api/feedback/<id>/conclusion`）→ 面板 10s 内显示。处理完重新挂 `watch`。
 
+**CLI 契约（AI 用法，无 MCP）**：参数/输出/错误/退出码见 `python pokechat.py schema --json`；
+`--json` 时 stdout 只有 JSON/NDJSON、日志走 stderr；失败返回结构化错误信封
+（`ok:false, code, message, hint, next, retryable, exitCode`）。最短说明见
+[AGENTS.md](../AGENTS.md)，完整契约见 [cli-contract.md](cli-contract.md)。
+
 想要常驻自动处理才显式开（默认不会跑 AI）：
 
 ```bash
-python pokechat.py up --agent auto
+python pokechat.py up --agent auto --json
 ```
 
 ## 4. 原生宿主（WebView）接入
@@ -84,9 +91,11 @@ window.PokeChat.attachHost({ send: function (msg) { /* 原生通道 */ } });
 | 样式被宿主改坏 | P1 会用 Shadow DOM 隔离；临时可提高宿主容器 z-index 或减少全局 `* { }` reset |
 | 多 checkout 互相干扰 | 基线按项目分开；`dataDir` 各自仓库独立，别指向共享目录 |
 
-## 7. 自检
+## 7. 自检与 AI 契约
 
 ```bash
-python pokechat.py doctor
-python tests/web/run_smoke.py   # headless Chrome 真实浏览器冒烟
+python pokechat.py doctor --json           # 全链路自检（结构化 checks/hint/next）
+python pokechat.py schema --json           # 机器可读命令规格（AI/CI 用）
+python pokechat.py watch --once --json     # 只读查看当前待处理
+python tests/web/run_smoke.py              # headless Chrome 真实浏览器冒烟（7 场景）
 ```

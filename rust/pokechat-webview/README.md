@@ -207,6 +207,10 @@ POC RESULT: PASS (18 checks, 0 failed)
    （截图上 launcher 周围是一个白色 164x40 方框）。退而求其次用了与 egui 清屏色一致的
    `with_background_color((13,17,23,255))`；截图里 launcher/note/panel 的深色底与 egui 背景基本融合，
    但**不是真正的玻璃透明**。要真透明需要继续试 WebView2 visual hosting / 分层窗口 / DWM 方案。
+   **2026-11-27 更新**：surface 模式下备注卡与 💬 面板已由 `pokechat.js` 改为**实心、贴满容器**
+   （方角、无渐变），宿主 WebView2 的不透明背景不再在弹窗周围露出「深色方框」，也没有半透明观感；
+   浏览器版仍保持原来的玻璃圆角。代价是宿主里这两个面板是方角；launcher 仍是小矩形
+   （周围与 egui 背景色可能有轻微差异），真透明仍待后续方案。
 
 ## 自检到底验了什么（9 项，winit 与 egui 宿主同款）
 

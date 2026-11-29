@@ -9,6 +9,7 @@ import io
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -253,11 +254,12 @@ class WatchTest(TempDirTest):
         state = os.path.join(self.tmp, ".state.json")
         with open(os.path.join(inbox, "1.json"), "w", encoding="utf-8") as fh:
             json.dump({"ts": "1", "path": "/p", "note": "x"}, fh, ensure_ascii=False)
-        out = io.StringIO()
-        with redirect_stdout(out):
-            code = pokechat.watch_run(inbox, state, once=True)
-        self.assertEqual(code, 0)
-        self.assertIn('"file": "1.json"', out.getvalue())
+        result = pokechat.watch_run(inbox, state, once=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["mode"], "once")
+        self.assertEqual(result["count"], 1)
+        self.assertEqual(result["items"][0]["file"], "1.json")
+        self.assertEqual(result["items"][0]["note"], "x")
         self.assertFalse(os.path.exists(state), "--once 不应写基线")
 
     def test_poll_picks_new_file_and_exits(self):
@@ -273,14 +275,23 @@ class WatchTest(TempDirTest):
                 json.dump({"ts": "new", "path": "/p", "note": "新反馈"}, fh, ensure_ascii=False)
 
         threading.Thread(target=writer, daemon=True).start()
-        out = io.StringIO()
-        with redirect_stdout(out):
-            code = pokechat.watch_run(inbox, state, interval=0.05, force_poll=True)
-        text = out.getvalue()
-        self.assertEqual(code, 0)
-        self.assertIn("new.json", text)
-        self.assertNotIn("old.json", text)
+        result = pokechat.watch_run(inbox, state, interval=0.05, force_poll=True)
+        names = [item["file"] for item in result["items"]]
+        self.assertEqual(names, ["new.json"])
+        self.assertFalse(result["timedOut"])
         self.assertTrue(os.path.isfile(state))
+
+    def test_timeout_returns_structured_empty_result(self):
+        state = os.path.join(self.tmp, ".state.json")
+        started = time.monotonic()
+        result = pokechat.watch_run(
+            self.tmp, state, interval=0.05, force_poll=True, timeout=0.4
+        )
+        elapsed = time.monotonic() - started
+        self.assertTrue(result["timedOut"])
+        self.assertEqual(result["count"], 0)
+        self.assertEqual(result["items"], [])
+        self.assertLess(elapsed, 5)
 
 
 class AgentTest(TempDirTest):
@@ -329,8 +340,9 @@ class InitTest(TempDirTest):
     def test_init_creates_config_prompt_data_and_gitignore(self):
         root = os.path.join(self.tmp, "proj")
         os.makedirs(root)
-        code = pokechat.init_project(root, os.path.join(root, ".pokechat.json"))
-        self.assertEqual(code, 0)
+        result = pokechat.init_project(root, os.path.join(root, ".pokechat.json"))
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["configCreated"])
         self.assertTrue(os.path.isfile(os.path.join(root, ".pokechat.json")))
         self.assertTrue(os.path.isfile(os.path.join(root, ".pokechat.prompt.md")))
         self.assertTrue(os.path.isdir(os.path.join(root, "data", "done")))
@@ -340,6 +352,19 @@ class InitTest(TempDirTest):
         self.assertIn("data/", content)
         self.assertIn(".pokechat/", content)
 
+    def test_init_quiet_returns_structured_result_without_stdout(self):
+        root = os.path.join(self.tmp, "proj2")
+        os.makedirs(root)
+        out = io.StringIO()
+        with redirect_stdout(out):
+            result = pokechat.init_project(
+                root, os.path.join(root, ".pokechat.json"), quiet=True
+            )
+        self.assertEqual(out.getvalue(), "")
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["event"], "init.done")
+        self.assertIn("next", result)
+
     def test_resolve_config_reads_data_dir_relative_to_config(self):
         root = os.path.join(self.tmp, "proj")
         os.makedirs(root)
@@ -348,6 +373,160 @@ class InitTest(TempDirTest):
         cfg = pokechat.resolve_config(os.path.join(root, ".pokechat.json"))
         self.assertEqual(os.path.normcase(cfg["dataDir"]), os.path.normcase(os.path.join(root, "inbox")))
         self.assertEqual(cfg["_root"], root)
+
+
+# --------------------------------------------------------------------------- #
+# CLI 契约（agent-friendly：--json / schema / 结构化错误 / 退出码）
+# --------------------------------------------------------------------------- #
+class CliContractTest(TempDirTest):
+    """通过子进程验证 CLI 契约（真实 argv/env/exit code/stdout-stderr 分离）。"""
+
+    def _run(self, args, env=None, cwd=None):
+        cmd = [sys.executable, os.path.join(REPO, "pokechat.py")] + list(args)
+        clean_env = dict(os.environ)
+        for key in (
+            "POKECHAT_JSON",
+            "POKECHAT_DIR",
+            "POKECHAT_PORT",
+            "POKECHAT_AGENT",
+            "POKECHAT_AGENT_MODE",
+        ):
+            clean_env.pop(key, None)
+        clean_env.update(env or {})
+        return subprocess.run(
+            cmd,
+            cwd=cwd or REPO,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=clean_env,
+            timeout=90,
+        )
+
+    def test_schema_json_lists_all_commands(self):
+        proc = self._run(["schema", "--json"])
+        self.assertEqual(proc.returncode, 0)
+        spec = json.loads(proc.stdout)
+        self.assertEqual(spec["name"], "pokechat.py")
+        expected = {"init", "serve", "up", "watch", "doctor", "schema"}
+        self.assertTrue(expected <= set(spec["commands"]))
+        for name in expected:
+            self.assertIn("usage", spec["commands"][name])
+            self.assertIn("output", spec["commands"][name])
+        self.assertIn("exitCodes", spec)
+        self.assertIn("agentDecisionTree", spec)
+        self.assertIn("errorEnvelope", spec["machineReadable"])
+
+    def test_schema_command_filter_and_markdown(self):
+        proc = self._run(["schema", "--command", "watch", "--json"])
+        self.assertEqual(proc.returncode, 0)
+        spec = json.loads(proc.stdout)
+        self.assertEqual(list(spec["commands"].keys()), ["watch"])
+        md = self._run(["schema", "--format", "markdown"])
+        self.assertEqual(md.returncode, 0)
+        self.assertIn("## 命令", md.stdout)
+        self.assertIn("### `watch`", md.stdout)
+        self.assertIn("python pokechat.py watch --json", md.stdout)
+
+    def test_usage_error_returns_json_envelope(self):
+        proc = self._run(["nosuchcmd", "--json"])
+        self.assertEqual(proc.returncode, 2)
+        envelope = json.loads(proc.stdout)
+        self.assertFalse(envelope["ok"])
+        self.assertEqual(envelope["code"], "USAGE")
+        self.assertEqual(envelope["exitCode"], 2)
+        self.assertTrue(envelope["hint"])
+        self.assertTrue(envelope["next"])
+
+    def test_bad_argument_returns_json_envelope(self):
+        proc = self._run(["up", "--port", "abc", "--json"])
+        self.assertEqual(proc.returncode, 2)
+        envelope = json.loads(proc.stdout)
+        self.assertEqual(envelope["code"], "USAGE")
+        self.assertIn("invalid int value", envelope["message"])
+
+    def test_doctor_json_envelope(self):
+        proc = self._run(["doctor", "--json", "--dir", self.tmp])
+        self.assertIn(proc.returncode, (0, 1))
+        envelope = json.loads(proc.stdout)
+        self.assertIn("checks", envelope)
+        self.assertEqual(envelope["exitCode"], proc.returncode)
+        self.assertTrue(all("level" in c and "name" in c for c in envelope["checks"]))
+
+    def test_watch_once_json_is_pure_json(self):
+        proc = self._run(["watch", "--once", "--json", "--dir", self.tmp])
+        self.assertEqual(proc.returncode, 0)
+        envelope = json.loads(proc.stdout)  # 必须是纯 JSON（没有人类摘要混入）
+        self.assertTrue(envelope["ok"])
+        self.assertEqual(envelope["mode"], "once")
+        self.assertEqual(envelope["count"], 0)
+        self.assertEqual(envelope["items"], [])
+
+        with open(os.path.join(self.tmp, "1.json"), "w", encoding="utf-8") as fh:
+            json.dump({"ts": "1", "path": "/p", "note": "改红"}, fh, ensure_ascii=False)
+        proc2 = self._run(["watch", "--once", "--json", "--dir", self.tmp])
+        envelope2 = json.loads(proc2.stdout)
+        self.assertEqual(envelope2["count"], 1)
+        self.assertEqual(envelope2["items"][0]["file"], "1.json")
+        self.assertEqual(envelope2["items"][0]["note"], "改红")
+
+    def test_watch_timeout_json(self):
+        started = time.monotonic()
+        proc = self._run(
+            [
+                "watch",
+                "--json",
+                "--poll",
+                "--interval",
+                "0.1",
+                "--timeout",
+                "1",
+                "--dir",
+                self.tmp,
+            ]
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(proc.returncode, 0)
+        envelope = json.loads(proc.stdout)
+        self.assertTrue(envelope["timedOut"])
+        self.assertEqual(envelope["count"], 0)
+        self.assertLess(elapsed, 15)
+
+    def test_env_json_mode(self):
+        proc = self._run(
+            ["watch", "--once", "--dir", self.tmp], env={"POKECHAT_JSON": "1"}
+        )
+        self.assertEqual(proc.returncode, 0)
+        json.loads(proc.stdout)  # 纯 JSON
+
+    def test_human_mode_output_unchanged(self):
+        proc = self._run(["watch", "--once", "--dir", self.tmp])
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("[watch] --once：", proc.stdout)
+        with self.assertRaises(json.JSONDecodeError):
+            json.loads(proc.stdout)
+
+    def test_init_json(self):
+        root = os.path.join(self.tmp, "proj")
+        os.makedirs(root)
+        proc = self._run(["init", "--json", "--dir", root])
+        self.assertEqual(proc.returncode, 0)
+        result = json.loads(proc.stdout)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["event"], "init.done")
+        self.assertTrue(os.path.isfile(os.path.join(root, ".pokechat.json")))
+        self.assertTrue(os.path.isdir(os.path.join(root, "data", "done")))
+        self.assertIn("next", result)
+
+    def test_up_once_json_with_agent_off(self):
+        proc = self._run(["up", "--once", "--json", "--dir", self.tmp])
+        self.assertEqual(proc.returncode, 0)
+        result = json.loads(proc.stdout)
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["event"], "up.once")
+        self.assertEqual(result["processed"], 0)
+        self.assertEqual(result["agent"]["mode"], "off")
 
 
 if __name__ == "__main__":

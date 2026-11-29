@@ -523,7 +523,8 @@ Flutter 与 Rust 各走通「原生拾取 → JS UI」全链路（至少 Windows
 ### P2 — 生态
 
 - Rust WebView 容器跨平台矩阵（Windows / macOS / Linux WebKitGTK）+ 独立置顶窗备选方案；
-- `pokechat mcp`（把队列暴露成 MCP 工具，给用户已启动的 AI 会话主动拉取）；
+- **CLI 契约作为唯一集成入口**（`schema --json` / `--json` 输出 / 结构化错误信封）；
+  **MCP 暂不做**——若未来需要，可由同一份 CLI spec 生成 stdio 适配器（不占端口、不改业务）；
 - 多项目隔离（状态基线/端口/数据目录）、并发与优先级、`data/errors/`。
 
 ---
@@ -558,6 +559,7 @@ Flutter 与 Rust 各走通「原生拾取 → JS UI」全链路（至少 Windows
 | 4 | Flutter 原生 UI | **直接删除**，不留 `ui:"native"` 降级开关 |
 | 5 | 启用环境 | **dev-only 默认**（§4.3：`dev` / `force` / `off` 三档） |
 | 6 | 分发优先级 | **拷仓库即用**，不做 pip/npm 发布 |
+| 7 | AI 集成形态 | **CLI-first，暂不做 MCP**：CLI 提供 `schema --json`（等价 MCP tools/list）、全命令 `--json`、结构化错误信封；`AGENTS.md` 给 AI 最短用法 |
 
 **仍待验证（PoC 性质，不阻塞开工）**：
 
@@ -579,18 +581,20 @@ Flutter 与 Rust 各走通「原生拾取 → JS UI」全链路（至少 Windows
 
 | P0 项 | 状态 | 证据 / 说明 |
 |---|---|---|
-| `pokechat.py` 控制面（serve / watch / init / doctor / up --agent） | ✅ | 单文件、零第三方依赖；`tests/test_pokechat.py` **21 条全过**；`doctor` / `watch --once` / `up --agent --once` CLI 端到端实测 |
+| `pokechat.py` 控制面（serve / watch / init / doctor / up --agent） | ✅ | 单文件、零第三方依赖；`tests/test_pokechat.py` **35 条全过**；`doctor` / `watch --once` / `up --agent --once` CLI 端到端实测 |
+| **CLI 契约（agent-friendly，无 MCP）** | ✅ | `schema --json` 机器可读命令规格（参数/输出/错误/退出码，等价 MCP tools/list）+ 全命令 `--json`（stdout 纯数据 / stderr 日志）+ 结构化错误信封与语义化退出码 + `watch --once --json` / `--timeout`；`AGENTS.md`（AI 用法）+ 自动生成 `docs/cli-contract.md`；**35 条 Python 测试（含 12 条 CLI 契约子进程测试）全过** |
 | 坑 A（默认本地模式 + 发送失败兜底） | ✅ | 默认 `apiPrefix` 不再恒真；发送失败自动转存本地队列；零参 `init()` 自动探测 |
-| 坑 B（服务端 PUT） | ✅ | `PUT /api/feedback/<id>` 支持 note/editing；21 条 Python 测试覆盖 |
+| 坑 B（服务端 PUT） | ✅ | `PUT /api/feedback/<id>` 支持 note/editing；35 条 Python 测试覆盖 |
 | 坑 C（Flutter 数据目录 + watch --dir） | ✅ | `poke_store.dart` 新解析顺序（含 `.pokechat.json`/BOM）+ `flutter/watch.py --dir`；10 条新分辨率测试；真实联调两端都解析到 `D:\Code\PokeChat\data` |
-| Web host 模式桥（attachHost / receive / ui.rect / pick.start / submit） | ✅ | `tests/web/run_smoke.py` headless Chrome **5 个场景 PASS**：host 桥 / 本地模式 / 生产 dev-only / 自动探测+HTTP 落盘 / demo 同源自连；宿主模式已禁用 JS 自身快捷键 |
+| Web host 模式桥（attachHost / receive / ui.rect / pick.start / submit） | ✅ | `tests/web/run_smoke.py` headless Chrome **7 个场景 PASS**：host 桥 / surface / attach-host / 本地模式 / 生产 dev-only / 自动探测+HTTP 落盘 / demo 同源自连；宿主模式已禁用 JS 自身快捷键 |
 | dev-only | ✅（Web + Flutter） | Web：生产域名默认不挂载、`?pokechat=1` 可开；Flutter：`PokeOverlay.defaultEnabled = kDebugMode 或 POKECHAT_ENABLED` |
 | Rust WebView 容器 PoC | ✅ | `rust/pokechat-webview`：wry 0.58.1；winit + egui/wgpu 宿主各 **9/9 PASS**；未改原 crate，`cargo test` 13 条仍全过 |
 | Rust 接真实 `pokechat.js` UI（P1） | ✅ | `pokechat-webview-real-ui`：`/embed.html` + surface 模式 + `Registry` 原生拾取 + submit + `reply.sync`，**18/18 自检 PASS**；实拍 [launcher](../rust/pokechat-webview/docs/real-js-ui-launcher.png) / [备注卡](../rust/pokechat-webview/docs/real-js-ui-note.png) / [💬 面板](../rust/pokechat-webview/docs/real-js-ui-panel.png) |
 | `attachHost` 误判 HTTP 后端（Rust 验证发现） | ✅ 已修 | 原 `attachHost` 会把模块默认 `apiPrefix` 当显式后端 → `submit` POST 到控制面而非宿主；改为 `doInit({bridge})`，并加浏览器冒烟回归 `smoke-attach-host.html` |
 | 控制面健壮性（WebView 断开 / 端口冲突） | ✅ | WebView/浏览器强制断开不再刷 `ConnectionResetError` traceback（`_Server.handle_error` 静默 + 主循环异常明确记录）；新增「半截请求 + RST 后服务仍存活」回归测试；清理残留 daemon；8123 被其它项目实例占用时用 `POKECHAT_PORT` 切换（Flutter/Rust demo 均支持） |
+| surface 模式弹窗观感（不透明 / 去底框） | ✅ | 备注卡与 💬 面板在宿主容器里改为**实心、贴满容器、无圆角留缝、无背景渐变**，宿主 WebView2 的不透明背景不再露出「深色方框」；浏览器冒烟新增样式断言（背景 alpha=1 / background-image none / radius 0）；实拍 [备注卡](p1-surface-opaque-note.png) / [💬 面板](p1-surface-opaque-panel.png) |
 | Flutter WebView 容器 PoC | ✅ | `webview_flutter_windows 1.3.1`；`flutter analyze` 0 issue；**30 条测试全过**；Windows example 构建成功并冒烟拉起 WebView2；桥/拾取/矩形/单容器/焦点已实现 |
-| JS surface 模式（原版 UI 进单容器 WebView） | ✅ | 宿主下发 `config.viewport` 自动切 surface 模式；`tests/web/run_smoke.py` **6 个场景 PASS**（新增 surface：launcher 宿主坐标 / pick.selected → note 容器 / 取消回 launcher） |
+| JS surface 模式（原版 UI 进单容器 WebView） | ✅ | 宿主下发 `config.viewport` 自动切 surface 模式；`tests/web/run_smoke.py` **7 个场景 PASS**（surface：launcher 宿主坐标 / pick.selected → note 容器 / 取消回 launcher；另含 attach-host 回归） |
 | Flutter 接真实 `pokechat.js` | ✅ | example 加载 `http://127.0.0.1:8123/embed.html`（控制面提供），窗口实拍就是原版 UI：[launcher](p0-flutter-real-js-launcher.png) / [备注卡](p0-flutter-real-js-note.png)；连不上控制面自动退回内联 PoC |
 | `.pokechat.prompt.md` 默认模板 | ✅ | 变量渲染 + agent 命令契约已实测 |
 | 接入文档（Web / Flutter） | ✅ | [integration-web.md](integration-web.md) / [integration-flutter.md](integration-flutter.md) |

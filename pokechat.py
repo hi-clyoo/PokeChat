@@ -109,6 +109,107 @@ DEFAULT_CONFIG = {
 
 
 # --------------------------------------------------------------------------- #
+# CLI 契约（agent-friendly）：退出码 / JSON 输出 / 结构化错误信封
+# --------------------------------------------------------------------------- #
+# 设计目标：CLI 也可以像 MCP 工具一样被 AI 使用——
+#   * `schema` 命令给出机器可读的「工具描述」（参数/输出/错误/退出码）；
+#   * `--json`（或 POKECHAT_JSON=1）时 stdout 只输出数据，日志走 stderr；
+#   * 出错统一返回 {ok:false, code, message, hint, next, retryable, exitCode}。
+EXIT_OK = 0
+EXIT_CHECK_FAILED = 1  # 仅 doctor：自检有 fail
+EXIT_USAGE = 2
+EXIT_STATE = 3
+EXIT_CONFIG = 4
+EXIT_ENV = 5
+
+DOCS_CLI = "docs/cli-contract.md"
+
+# 在 argparse 解析之前就要知道是否要 JSON（argparse 的报错也要走信封）
+_JSON_REQUESTED = False
+
+
+def _env_json_default() -> bool:
+    return os.environ.get("POKECHAT_JSON", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def json_requested(args=None) -> bool:
+    """当前调用是否要求机器可读输出（--json / POKECHAT_JSON=1）。"""
+    if _JSON_REQUESTED or _env_json_default():
+        return True
+    return bool(getattr(args, "json", False)) if args is not None else False
+
+
+def _emit(obj) -> None:
+    """stdout 输出一行 JSON（机器可读模式）。"""
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+
+class PokeChatError(Exception):
+    """可被 CLI 规约化的错误：结构化信封 + 语义化退出码。
+
+    对 AI 来说，`hint` 解释为什么错，`next` 给出可直接复制执行的下一步命令。
+    """
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        hint: str = "",
+        next_cmd: str = "",
+        retryable: bool = False,
+        exit_code: int = EXIT_STATE,
+        docs: str = DOCS_CLI,
+    ):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.hint = hint
+        self.next_cmd = next_cmd
+        self.retryable = retryable
+        self.exit_code = exit_code
+        self.docs = docs
+
+    def envelope(self) -> dict:
+        return {
+            "ok": False,
+            "code": self.code,
+            "message": self.message,
+            "hint": self.hint,
+            "next": self.next_cmd,
+            "retryable": self.retryable,
+            "exitCode": self.exit_code,
+            "docs": self.docs,
+        }
+
+    def report(self, use_json: bool) -> int:
+        if use_json:
+            _emit(self.envelope())
+        else:
+            log("[pokechat] 错误 %s：%s" % (self.code, self.message))
+            if self.hint:
+                log("  原因/提示：" + self.hint)
+            if self.next_cmd:
+                log("  下一步：" + self.next_cmd)
+            log("  命令说明：python pokechat.py schema --json")
+        return self.exit_code
+
+
+def _usage_error(message: str, json_mode: bool) -> int:
+    return PokeChatError(
+        "USAGE",
+        message,
+        hint="命令或参数不合法；用 `python pokechat.py schema --json` 查看完整参数定义",
+        next_cmd="python pokechat.py --help",
+        exit_code=EXIT_USAGE,
+    ).report(json_mode)
+
+
+# --------------------------------------------------------------------------- #
 # 基础工具
 # --------------------------------------------------------------------------- #
 def log(msg: str) -> None:
@@ -690,17 +791,38 @@ def _save_seen(state: str, seen: set) -> None:
         pass
 
 
-def _emit_news(news: list, seen: set, state: str, inbox: str) -> None:
-    for name in news:
-        try:
-            item = _load_json(os.path.join(inbox, name))
-        except Exception:  # noqa: BLE001
-            item = {}
-        payload = {"file": name}
-        if isinstance(item, dict):
-            payload.update(normalize_record(item, stem=name[:-5]))
-        print(json.dumps(payload, ensure_ascii=False), flush=True)
-    _save_seen(state, seen)
+def _read_item(inbox: str, name: str) -> dict:
+    """读取一条收件箱条目，附带文件名并归一化字段。"""
+    try:
+        item = _load_json(os.path.join(inbox, name))
+    except Exception:  # noqa: BLE001
+        item = {}
+    payload = {"file": name}
+    if isinstance(item, dict):
+        payload.update(normalize_record(item, stem=name[:-5]))
+    return payload
+
+
+def _read_news(inbox: str, news: list) -> list:
+    return [_read_item(inbox, name) for name in news]
+
+
+def _time_left(deadline):
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+def _watch_result(inbox: str, news: list, timed_out: bool = False) -> dict:
+    items = _read_news(inbox, news)
+    return {
+        "ok": True,
+        "mode": "watch",
+        "count": len(items),
+        "items": items,
+        "timedOut": bool(timed_out),
+        "inbox": inbox,
+    }
 
 
 def watch_run(
@@ -709,55 +831,59 @@ def watch_run(
     interval: float = 2.0,
     once: bool = False,
     force_poll: bool = False,
-) -> int:
-    """阻塞监听；发现新反馈 → 打印 JSON → 退出（退出即通知）。"""
+    timeout: float | None = None,
+) -> dict:
+    """监听收件箱并返回结构化结果（本函数不写 stdout，由 CLI 渲染）。
+
+    - `once=True`：只读报告当前 pending，不推进基线；
+    - 阻塞模式：发现新反馈 → 返回 items 并更新基线（退出即通知）；
+    - `timeout`：阻塞模式下最多等 N 秒，超时返回 timedOut=True（供 agent 循环用）。
+    """
     inbox = os.path.abspath(inbox)
     os.makedirs(inbox, exist_ok=True)
+    deadline = time.monotonic() + float(timeout) if timeout else None
+
     if once:
-        # 调试用：**纯只读**报告当前 pending，不改基线
-        # （不能先跑基线——那会把现存文件全吞进基线，什么都查不出来）
+        # 纯只读：不能先跑基线（那会把现存文件全吞进基线，什么都查不出来）
         news = sorted(_pending_names(inbox) - _load_seen(state))
-        for name in news:
-            try:
-                item = _load_json(os.path.join(inbox, name))
-            except Exception:  # noqa: BLE001
-                item = {}
-            payload = {"file": name}
-            if isinstance(item, dict):
-                payload.update(normalize_record(item, stem=name[:-5]))
-            print(json.dumps(payload, ensure_ascii=False), flush=True)
-        print(
-            "[watch] --once：%d 条待处理（%d 个文件在收件箱）"
-            % (len(news), len(_pending_names(inbox))),
-            flush=True,
-        )
-        return 0
+        items = _read_news(inbox, news)
+        return {
+            "ok": True,
+            "mode": "once",
+            "count": len(items),
+            "items": items,
+            "timedOut": False,
+            "inbox": inbox,
+        }
 
     if not force_poll:
         try:
             import select  # noqa: PLC0415
 
             if hasattr(select, "kqueue"):
-                return _watch_kqueue(inbox, state)
+                return _watch_kqueue(inbox, state, deadline=deadline)
         except Exception as exc:  # noqa: BLE001
             log("[watch] kqueue 不可用，回退轮询：%r" % (exc,))
 
     log("[watch] 轮询模式（%.1fs）监听 %s" % (interval, inbox))
-    return _watch_poll(inbox, state, interval)
+    return _watch_poll(inbox, state, interval, deadline)
 
 
-def _watch_poll(inbox: str, state: str, interval: float) -> int:
+def _watch_poll(inbox: str, state: str, interval: float, deadline=None) -> dict:
     seen = _load_seen(state) | _pending_names(inbox)
     _save_seen(state, seen)
     while True:
         news = sorted(_pending_names(inbox) - seen)
         if news:
-            _emit_news(news, seen | set(news), state, inbox)
-            return 0
-        time.sleep(interval)
+            _save_seen(state, seen | set(news))
+            return _watch_result(inbox, news)
+        left = _time_left(deadline)
+        if left is not None and left <= 0:
+            return _watch_result(inbox, [], timed_out=True)
+        time.sleep(min(interval, left) if left is not None else interval)
 
 
-def _watch_kqueue(inbox: str, state: str, timeout: float = 60.0) -> int:
+def _watch_kqueue(inbox: str, state: str, deadline=None, timeout: float = 60.0) -> dict:
     import select  # noqa: PLC0415
 
     fd = os.open(inbox, os.O_RDONLY)
@@ -777,14 +903,18 @@ def _watch_kqueue(inbox: str, state: str, timeout: float = 60.0) -> int:
     seen = _load_seen(state) | _pending_names(inbox)
     _save_seen(state, seen)
     while True:
+        left = _time_left(deadline)
+        if left is not None and left <= 0:
+            return _watch_result(inbox, [], timed_out=True)
+        wait = min(timeout, left) if left is not None else timeout
         try:
-            kq.control(None, 16, timeout)
+            kq.control(None, 16, wait)
         except OSError:
             time.sleep(1)
         news = sorted(_pending_names(inbox) - seen)
         if news:
-            _emit_news(news, seen | set(news), state, inbox)
-            return 0
+            _save_seen(state, seen | set(news))
+            return _watch_result(inbox, news)
         try:
             kq.control([ev], 0, 0)
         except OSError:
@@ -1168,26 +1298,42 @@ def print_doctor(checks: list) -> None:
 # --------------------------------------------------------------------------- #
 # init / serve / up
 # --------------------------------------------------------------------------- #
-def init_project(root: str, config_path: str, force: bool = False) -> int:
+def init_project(
+    root: str, config_path: str, force: bool = False, quiet: bool = False
+) -> dict:
+    """初始化项目：配置 / prompt 模板 / 数据目录 / .gitignore。
+
+    返回结构化结果（供 `--json` 直接输出）；`quiet=True` 时不打印过程日志。
+    """
     root = os.path.abspath(root)
     config_path = os.path.abspath(config_path)
     os.makedirs(os.path.dirname(config_path) or root, exist_ok=True)
 
+    def say(msg: str) -> None:
+        if not quiet:
+            print(msg)
+
+    wrote_config = False
+    skipped_config = False
     if os.path.isfile(config_path) and not force:
-        print("[init] 已存在 %s（跳过；--force 可覆盖）" % config_path)
+        skipped_config = True
+        say("[init] 已存在 %s（跳过；--force 可覆盖）" % config_path)
     else:
         _atomic_write_json(config_path, {"version": 1})
-        print("[init] 写入 %s" % config_path)
+        wrote_config = True
+        say("[init] 写入 %s" % config_path)
 
     prompt_path = os.path.join(root, PROMPT_NAME)
+    wrote_prompt = False
     if not os.path.isfile(prompt_path):
         with open(prompt_path, "w", encoding="utf-8") as fh:
             fh.write(DEFAULT_PROMPT)
-        print("[init] 写入 %s（可自行修改）" % prompt_path)
+        wrote_prompt = True
+        say("[init] 写入 %s（可自行修改）" % prompt_path)
 
     data_dir = os.path.join(root, "data")
     ensure_layout(data_dir)
-    print("[init] 数据目录 %s（inbox / processing / done / shots）" % data_dir)
+    say("[init] 数据目录 %s（inbox / processing / done / shots）" % data_dir)
 
     gitignore = os.path.join(root, ".gitignore")
     existing = ""
@@ -1201,27 +1347,76 @@ def init_project(root: str, config_path: str, force: bool = False) -> int:
                 fh.write("\n")
             for entry in missing:
                 fh.write(entry + "\n")
-        print("[init] .gitignore 追加：%s" % ", ".join(missing))
+        say("[init] .gitignore 追加：%s" % ", ".join(missing))
 
-    print("")
-    print("下一步：")
-    print("  1) 起服务：   python pokechat.py up")
-    print("  2) 接入 Web：  <script src=\"pokechat.js\"></script> + PokeChat.init()")
-    print("  3) 启动处理端（在你自己的 AI 会话里）：python pokechat.py watch")
-    return 0
+    say("")
+    say("下一步：")
+    say("  1) 起服务：   python pokechat.py up")
+    say("  2) 接入 Web：  <script src=\"pokechat.js\"></script> + PokeChat.init()")
+    say("  3) 启动处理端（在你自己的 AI 会话里）：python pokechat.py watch --json")
+    return {
+        "ok": True,
+        "event": "init.done",
+        "root": root,
+        "config": config_path,
+        "configCreated": wrote_config,
+        "configSkipped": skipped_config,
+        "prompt": prompt_path,
+        "promptCreated": wrote_prompt,
+        "dataDir": data_dir,
+        "gitignoreAdded": missing,
+        "next": [
+            "python pokechat.py doctor --json",
+            "python pokechat.py up",
+            "python pokechat.py watch --json",
+        ],
+        "docs": DOCS_CLI,
+    }
 
 
-def cmd_serve(cfg: dict, host: str | None, port: int | None) -> int:
-    httpd, actual_port = create_server(cfg, host=host, port=port)
+def _bind_or_raise(cfg: dict, host: str | None, port: int | None):
+    try:
+        return create_server(cfg, host=host, port=port)
+    except OSError as exc:
+        raise PokeChatError(
+            "ENV_PORT_BUSY",
+            "无法绑定 HTTP 端口：%r" % (exc,),
+            hint="端口可能被其它进程占用（默认 8123）；换端口或停掉占用进程",
+            next_cmd="python pokechat.py up --port 8127",
+            retryable=True,
+            exit_code=EXIT_ENV,
+        ) from exc
+
+
+def cmd_serve(cfg: dict, host: str | None, port: int | None, json_mode: bool = False) -> int:
+    httpd, actual_port = _bind_or_raise(cfg, host, port)
     url = "http://%s:%d" % (cfg["server"]["host"], actual_port)
-    print("[pokechat] 服务已启动：%s" % url)
-    print("[pokechat] 数据目录：%s" % cfg["dataDir"])
-    print("[pokechat] 处理端默认未启动：在你自己的 AI 会话里跑 python pokechat.py watch")
-    print("[pokechat] Ctrl+C 退出")
+    if json_mode:
+        _emit(
+            {
+                "ok": True,
+                "event": "server.started",
+                "url": url,
+                "host": cfg["server"]["host"],
+                "port": actual_port,
+                "dataDir": cfg["dataDir"],
+                "pid": os.getpid(),
+                "agent": {"mode": "off"},
+            }
+        )
+        log("[pokechat] 服务已启动：%s（Ctrl+C 退出）" % url)
+    else:
+        print("[pokechat] 服务已启动：%s" % url)
+        print("[pokechat] 数据目录：%s" % cfg["dataDir"])
+        print("[pokechat] 处理端默认未启动：在你自己的 AI 会话里跑 python pokechat.py watch")
+        print("[pokechat] Ctrl+C 退出")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n[pokechat] 已停止")
+        if not json_mode:
+            print("\n[pokechat] 已停止")
+        else:
+            log("[pokechat] 已停止")
     except Exception as exc:  # noqa: BLE001 - 主循环异常要清楚记录，不能裸崩
         log("[pokechat] 服务异常退出：%r" % (exc,))
         traceback.print_exc()
@@ -1235,32 +1430,75 @@ def cmd_serve(cfg: dict, host: str | None, port: int | None) -> int:
     return 0
 
 
-def cmd_up(cfg: dict, args) -> int:
+def cmd_up(cfg: dict, args, json_mode: bool = False) -> int:
     adapter = resolve_agent(cfg, args.agent)
     dry_run = bool(args.dry_run)
     cfg["_dry_run"] = dry_run
-
-    if adapter["kind"] == "off":
-        print("[pokechat] 处理端：off（默认，用户主动启动）")
-        print("[pokechat] 要在自己的 AI 会话里处理反馈：python pokechat.py watch")
-    else:
-        print(
-            "[pokechat] 处理端：%s（%s）"
-            % (adapter["kind"], adapter.get("label") or "?")
-        )
+    agent_info = {"mode": adapter["kind"], "label": adapter.get("label") or ""}
 
     if getattr(args, "once", False):
         if adapter["kind"] == "off":
-            print("[pokechat] --once：处理端为 off，无需处理")
+            result = {
+                "ok": True,
+                "event": "up.once",
+                "processed": 0,
+                "agent": agent_info,
+                "note": "处理端为 off（默认，用户主动启动）；没有处理任何反馈",
+                "dataDir": cfg["dataDir"],
+            }
+            if json_mode:
+                _emit(result)
+            else:
+                print("[pokechat] 处理端：off（默认，用户主动启动）")
+                print("[pokechat] --once：处理端为 off，无需处理")
             return 0
         count = process_pending_once(cfg, adapter, dry_run=dry_run)
-        print("[pokechat] --once：处理 %d 条" % count)
+        result = {
+            "ok": True,
+            "event": "up.once",
+            "processed": count,
+            "dryRun": dry_run,
+            "agent": agent_info,
+            "dataDir": cfg["dataDir"],
+        }
+        if json_mode:
+            _emit(result)
+        else:
+            if adapter["kind"] != "off":
+                print(
+                    "[pokechat] 处理端：%s（%s）"
+                    % (adapter["kind"], adapter.get("label") or "?")
+                )
+            print("[pokechat] --once：处理 %d 条" % count)
         return 0
 
-    httpd, actual_port = create_server(cfg)
+    httpd, actual_port = _bind_or_raise(cfg, None, None)
     url = "http://%s:%d" % (cfg["server"]["host"], actual_port)
-    print("[pokechat] 服务已启动：%s" % url)
-    print("[pokechat] 数据目录：%s" % cfg["dataDir"])
+    if json_mode:
+        _emit(
+            {
+                "ok": True,
+                "event": "server.started",
+                "url": url,
+                "host": cfg["server"]["host"],
+                "port": actual_port,
+                "dataDir": cfg["dataDir"],
+                "pid": os.getpid(),
+                "agent": agent_info,
+            }
+        )
+        log("[pokechat] 服务已启动：%s（Ctrl+C 退出）" % url)
+    else:
+        if adapter["kind"] == "off":
+            print("[pokechat] 处理端：off（默认，用户主动启动）")
+            print("[pokechat] 要在自己的 AI 会话里处理反馈：python pokechat.py watch")
+        else:
+            print(
+                "[pokechat] 处理端：%s（%s）"
+                % (adapter["kind"], adapter.get("label") or "?")
+            )
+        print("[pokechat] 服务已启动：%s" % url)
+        print("[pokechat] 数据目录：%s" % cfg["dataDir"])
     if adapter["kind"] != "off":
         thread = threading.Thread(
             target=agent_loop,
@@ -1269,11 +1507,14 @@ def cmd_up(cfg: dict, args) -> int:
             name="pokechat-agent",
         )
         thread.start()
-        print("[pokechat] Agent 常驻线程已启动（Ctrl+C 退出）")
+        (log if json_mode else print)("[pokechat] Agent 常驻线程已启动（Ctrl+C 退出）")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n[pokechat] 已停止")
+        if not json_mode:
+            print("\n[pokechat] 已停止")
+        else:
+            log("[pokechat] 已停止")
     except Exception as exc:  # noqa: BLE001
         log("[pokechat] 服务异常退出：%r" % (exc,))
         traceback.print_exc()
@@ -1283,51 +1524,536 @@ def cmd_up(cfg: dict, args) -> int:
     return 0
 
 
-def cmd_watch(cfg: dict, args) -> int:
+def cmd_watch(cfg: dict, args, json_mode: bool = False) -> int:
     inbox = os.path.abspath(args.dir or cfg["dataDir"])
     state = args.state or watch_state_default(inbox, cfg["_root"])
-    return watch_run(
+    result = watch_run(
         inbox,
         state,
         interval=float(args.interval),
         once=bool(args.once),
         force_poll=bool(args.poll),
+        timeout=args.timeout,
     )
+    if json_mode:
+        if result["mode"] == "once":
+            _emit(
+                {
+                    "ok": True,
+                    "mode": "once",
+                    "count": result["count"],
+                    "items": result["items"],
+                    "inbox": result["inbox"],
+                    "timedOut": False,
+                }
+            )
+        else:
+            for item in result["items"]:
+                _emit(item)  # 阻塞模式：每条反馈一行 NDJSON
+            if result.get("timedOut"):
+                _emit(
+                    {
+                        "ok": True,
+                        "mode": "watch",
+                        "count": 0,
+                        "items": [],
+                        "timedOut": True,
+                        "inbox": result["inbox"],
+                    }
+                )
+        return 0
+    for item in result["items"]:
+        print(json.dumps(item, ensure_ascii=False), flush=True)
+    if result["mode"] == "once":
+        print(
+            "[watch] --once：%d 条待处理（%d 个文件在收件箱）"
+            % (result["count"], len(_pending_names(inbox))),
+            flush=True,
+        )
+    elif result.get("timedOut"):
+        log("[watch] 超时（%ss）：没有新反馈" % args.timeout)
+    return 0
 
 
-def cmd_doctor(cfg: dict, args) -> int:
+def cmd_doctor(cfg: dict, args, json_mode: bool = False) -> int:
     checks = doctor_checks(cfg)
-    if args.json:
-        print(json.dumps(
-            {"ok": not any(c["level"] == "fail" for c in checks), "checks": checks},
-            ensure_ascii=False,
-            indent=2,
-        ))
+    ok = not any(c["level"] == "fail" for c in checks)
+    exit_code = EXIT_OK if ok else EXIT_CHECK_FAILED
+    if json_mode:
+        _emit(
+            {
+                "ok": ok,
+                "code": "OK" if ok else "CHECK_FAILED",
+                "checks": checks,
+                "exitCode": exit_code,
+                "dataDir": cfg["dataDir"],
+                "config": cfg["_config_path"],
+                "next": []
+                if ok
+                else [
+                    "python pokechat.py init",
+                    "python pokechat.py up",
+                    "python pokechat.py doctor --json",
+                ],
+                "docs": DOCS_CLI,
+            }
+        )
     else:
         print_doctor(checks)
-    return 0 if not any(c["level"] == "fail" for c in checks) else 1
+    return exit_code
+
+
+def cmd_schema(args) -> int:
+    spec = _schema_payload(getattr(args, "command", None))
+    if getattr(args, "format", "json") == "markdown":
+        print(_render_schema_markdown(spec))
+    else:
+        print(json.dumps(spec, ensure_ascii=False, indent=2))
+    return 0
 
 
 # --------------------------------------------------------------------------- #
-# CLI
+# CLI 契约（机器可读 schema，单一事实源）
 # --------------------------------------------------------------------------- #
-def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="pokechat.py",
-        description="PokeChat 控制面：服务 / 收件箱 / 事件监听 / 可选 Agent / 自检",
+def _p(name, type_, description, required=False, default=None, choices=None):
+    item = {"name": name, "type": type_, "description": description}
+    if required:
+        item["required"] = True
+    if default is not None:
+        item["default"] = default
+    if choices:
+        item["choices"] = list(choices)
+    return item
+
+
+CLI_SPEC = {
+    "name": "pokechat.py",
+    "version": VERSION,
+    "protocolVersion": 1,
+    "summary": "PokeChat 控制面 CLI：HTTP 服务 / 收件箱 / 事件监听 / 可选 Agent / 自检 / 机器可读 schema。",
+    "description": (
+        "给人（手动、CI）和 AI agent 共用的单一 CLI 契约：参数、输出、错误、退出码都是稳定的。\n"
+        "AI 优先使用 `--json`（或环境变量 POKECHAT_JSON=1）：stdout 只输出数据，日志/进度一律走 stderr；\n"
+        "失败时统一返回结构化错误信封（code/message/hint/next/retryable/exitCode），可直接据此自愈。\n"
+        "MCP 暂不提供（目标是把 CLI 本身做成可被 agent 发现和调用的工具）。"
+    ),
+    "usage": "python pokechat.py [--config FILE] [--json] {init,serve,up,watch,doctor,schema} ...",
+    "machineReadable": {
+        "flag": "--json",
+        "env": "POKECHAT_JSON=1",
+        "streams": {
+            "stdout": "数据：JSON / NDJSON（--json）或人类可读结果（默认）",
+            "stderr": "日志、进度、警告；--json 时不污染 stdout",
+        },
+        "successEnvelope": "每条命令不同，见 commands.<name>.output",
+        "errorEnvelope": {
+            "ok": False,
+            "code": "USAGE | ENV_PORT_BUSY | CONFIG_NOT_WRITABLE | ...（见 commands.<name>.errors）",
+            "message": "给机器/人都能读的错误说明",
+            "hint": "为什么会错、怎么修",
+            "next": "可直接复制执行的下一条命令（可能为空）",
+            "retryable": "是否值得重试（bool）",
+            "exitCode": "语义化退出码（int）",
+            "docs": DOCS_CLI,
+        },
+    },
+    "exitCodes": {
+        "0": "成功",
+        "1": "doctor 自检有 fail（仅 doctor）",
+        "2": "用法/参数错误（USAGE）",
+        "3": "状态错误（STATE：找不到条目等）",
+        "4": "配置错误（CONFIG：配置/目录不可用）",
+        "5": "环境/服务错误（ENV：端口被占用、服务不可达）",
+        "130": "被 Ctrl+C 中断",
+    },
+    "commands": {
+        "init": {
+            "summary": "初始化项目：生成 .pokechat.json / .pokechat.prompt.md / data 目录 / 追加 .gitignore。",
+            "whenToUse": "第一次接入某个项目时执行；幂等，可重复执行（不加 --force 时不会覆盖已有配置）。",
+            "sideEffects": "写配置与 prompt 模板、创建 data/ 子目录、向 .gitignore 追加 data/ 与 .pokechat/。",
+            "preconditions": [],
+            "usage": "python pokechat.py init [--dir ROOT] [--force] [--json]",
+            "parameters": [
+                _p("--dir", "string", "项目根目录（默认当前目录）", default="cwd"),
+                _p("--force", "bool", "覆盖已存在的配置", default=False),
+                _p("--json", "bool", "机器可读输出", default=False),
+            ],
+            "output": {
+                "format": "single-json",
+                "fields": {
+                    "ok": "true",
+                    "event": "init.done",
+                    "config": "配置文件绝对路径",
+                    "configCreated": "是否新建配置",
+                    "configSkipped": "是否因为已存在而跳过",
+                    "prompt": "prompt 模板路径",
+                    "promptCreated": "是否新建 prompt 模板",
+                    "dataDir": "数据目录绝对路径",
+                    "gitignoreAdded": "本次追加的 .gitignore 条目",
+                    "next": "建议的下一条命令数组",
+                },
+            },
+            "examples": [
+                "python pokechat.py init --json",
+                "python pokechat.py init --dir ../my-app --json",
+            ],
+            "errors": ["USAGE", "CONFIG_NOT_WRITABLE"],
+            "exitCodes": {"0": "成功", "2": "参数错误", "4": "目标目录不可写"},
+        },
+        "serve": {
+            "summary": "只启动 HTTP 服务（UI 数据面），不处理反馈。",
+            "whenToUse": "只需要浏览器/WebView 客户端拉 UI、状态和历史时；处理反馈用 watch（或 up --agent）。",
+            "sideEffects": "监听 127.0.0.1:8123（或配置端口），写 data/server.json，Ctrl+C 退出。",
+            "preconditions": ["建议先执行 init（没有配置也能用默认值）"],
+            "usage": "python pokechat.py serve [--dir DATA] [--host HOST] [--port PORT] [--json]",
+            "parameters": [
+                _p("--dir", "string", "数据目录（默认 dataDir）"),
+                _p("--host", "string", "监听地址", default="127.0.0.1"),
+                _p("--port", "int", "端口；被占用时自动向后探测 12 个", default=8123),
+                _p("--json", "bool", "启动时打印一行 JSON 事件", default=False),
+            ],
+            "output": {
+                "format": "json-line-then-serve",
+                "fields": {
+                    "ok": "true",
+                    "event": "server.started",
+                    "url": "实际监听地址",
+                    "host": "实际 host",
+                    "port": "实际 port",
+                    "dataDir": "数据目录",
+                    "pid": "进程号",
+                    "agent": {"mode": "off"},
+                },
+            },
+            "examples": ["python pokechat.py serve --json"],
+            "errors": ["ENV_PORT_BUSY", "CONFIG_NOT_WRITABLE"],
+            "exitCodes": {"0": "正常退出", "2": "参数错误", "4": "数据目录不可写", "5": "端口/网络错误"},
+        },
+        "up": {
+            "summary": "启动 HTTP 服务；显式 --agent 时才常驻自动处理反馈（默认不跑任何 AI）。",
+            "whenToUse": "需要 UI + 自动处理时；或 `--once` 只处理一轮 pending。默认推荐 watch（用户在自己会话里处理）。",
+            "sideEffects": "同 serve；--agent 时额外起后台线程执行命令（并发 1），并写 data/agent.log。",
+            "preconditions": ["若要 --agent：对应的 agent CLI 已安装，或配置 agent.command"],
+            "usage": "python pokechat.py up [--dir DATA] [--host HOST] [--port PORT] [--agent [CMD]] [--dry-run] [--once] [--json]",
+            "parameters": [
+                _p("--dir", "string", "数据目录"),
+                _p("--host", "string", "监听地址", default="127.0.0.1"),
+                _p("--port", "int", "端口", default=8123),
+                _p("--agent", "string", "显式启用处理端：auto / api / 任意命令字符串；不传 = off", default=None),
+                _p("--dry-run", "bool", "只打印将执行的内容，不真正执行", default=False),
+                _p("--once", "bool", "只处理一轮 pending 后退出，不起服务", default=False),
+                _p("--json", "bool", "机器可读输出", default=False),
+            ],
+            "output": {
+                "format": "json-line(s)",
+                "events": {
+                    "server.started": "同 serve 的字段 + agent.mode/agent.label",
+                    "up.once": "processed / dryRun / agent / dataDir",
+                },
+            },
+            "examples": [
+                "python pokechat.py up --json",
+                "python pokechat.py up --agent auto --json",
+                "python pokechat.py up --agent \"claude -p\" --once --json",
+            ],
+            "errors": ["ENV_PORT_BUSY", "CONFIG_AGENT_COMMAND", "CONFIG_NOT_WRITABLE"],
+            "exitCodes": {"0": "成功", "2": "参数错误", "4": "配置错误", "5": "端口/网络错误"},
+        },
+        "watch": {
+            "summary": "等待新反馈；发现后输出并退出（退出=通知信号）。",
+            "whenToUse": "推荐处理方式：用户在自己的 AI 会话里把它当后台任务挂上，被通知后用 --json 拿到条目。不要写成死循环。",
+            "sideEffects": "发现新反馈后更新按项目分开的已见基线（--once 不更新，纯只读）。",
+            "preconditions": ["通常先执行 init；收件箱目录不存在会自动创建"],
+            "usage": "python pokechat.py watch [--dir DATA] [--state FILE] [--interval SEC] [--poll] [--timeout SEC] [--once] [--json]",
+            "parameters": [
+                _p("--dir", "string", "收件箱目录（默认 dataDir）"),
+                _p("--state", "string", "已见文件基线路径（默认按项目路径哈希生成）"),
+                _p("--interval", "float", "轮询间隔秒", default=2.0),
+                _p("--poll", "bool", "强制轮询（Windows 建议；无 kqueue 时自动回退）", default=False),
+                _p("--timeout", "float", "阻塞模式最多等待 N 秒；超时返回 timedOut=true", default=None),
+                _p("--once", "bool", "只报告当前 pending，不推进基线", default=False),
+                _p("--json", "bool", "机器可读输出", default=False),
+            ],
+            "output": {
+                "formats": {
+                    "once+json": "单个信封 {ok,mode:\"once\",count,items[],inbox,timedOut:false}",
+                    "block+json": "每条新反馈一行 NDJSON（item 对象）；超时额外一行 {ok,mode:\"watch\",count:0,timedOut:true,inbox}",
+                    "once+human": "每条 pending 一行 JSON + 一行人类摘要",
+                    "block+human": "每条新反馈一行 JSON，无摘要",
+                },
+                "itemFields": {
+                    "file": "收件箱文件名",
+                    "ts": "条目 id（毫秒级时间戳）",
+                    "path": "页面/路由",
+                    "selector": "组件选择器",
+                    "name": "组件名称（data-name / Semantics）",
+                    "text": "组件文案",
+                    "note": "用户备注",
+                    "image": "截图相对路径（可选）",
+                    "conclusion": "AI 结论（已处理时存在）",
+                },
+            },
+            "examples": [
+                "python pokechat.py watch --json",
+                "python pokechat.py watch --once --json",
+                "python pokechat.py watch --timeout 30 --json",
+            ],
+            "errors": ["USAGE", "CONFIG_NOT_WRITABLE"],
+            "exitCodes": {"0": "成功（发现反馈或超时）", "2": "参数错误", "4": "目录不可写"},
+        },
+        "doctor": {
+            "summary": "全链路自检：配置 / 数据目录 / 服务 / Agent / 客户端 / gitignore。",
+            "whenToUse": "接入后第一步；任何“没反应/没回复”问题先跑它。",
+            "sideEffects": "只读（会创建必要的空数据目录结构以便探测可写性）。",
+            "preconditions": [],
+            "usage": "python pokechat.py doctor [--dir DATA] [--json]",
+            "parameters": [
+                _p("--dir", "string", "数据目录"),
+                _p("--json", "bool", "机器可读输出", default=False),
+            ],
+            "output": {
+                "format": "single-json",
+                "fields": {
+                    "ok": "是否没有 fail",
+                    "code": "OK | CHECK_FAILED",
+                    "checks": "每项 {level,name,detail,hint}",
+                    "exitCode": "0 或 1",
+                    "next": "失败时建议执行的命令数组",
+                },
+            },
+            "examples": ["python pokechat.py doctor --json"],
+            "errors": ["USAGE"],
+            "exitCodes": {"0": "全部通过", "1": "有 fail 项", "2": "参数错误"},
+        },
+        "schema": {
+            "summary": "输出本 CLI 的机器可读规格（等价 MCP 的 tools/list；MCP 暂不提供）。",
+            "whenToUse": "AI/CI 需要发现命令、参数、输出、错误和退出码时；先读 schema 再调用，不要猜。",
+            "sideEffects": "只读。",
+            "preconditions": [],
+            "usage": "python pokechat.py schema [--format json|markdown] [--command NAME]",
+            "parameters": [
+                _p("--format", "enum", "输出格式", default="json", choices=["json", "markdown"]),
+                _p("--command", "string", "只看某个命令的规格", default=None),
+            ],
+            "output": {"format": "json-spec-or-markdown", "fields": {"JSON": "本文件的全部内容"}},
+            "examples": [
+                "python pokechat.py schema --json",
+                "python pokechat.py schema --command watch",
+                "python pokechat.py schema --format markdown > docs/cli-contract.md",
+            ],
+            "errors": ["USAGE"],
+            "exitCodes": {"0": "成功", "2": "参数错误"},
+        },
+    },
+    "quickstart": [
+        "python pokechat.py init --json",
+        "python pokechat.py doctor --json",
+        "python pokechat.py up                # 需要 UI/浏览器时起服务",
+        "python pokechat.py watch --json      # 用户在自己的 AI 会话里等通知并处理",
+    ],
+    "agentDecisionTree": [
+        "1. 先 `python pokechat.py doctor --json`；ok=false 就按 checks[].hint / next 修。",
+        "2. 要等用户反馈：`python pokechat.py watch --json`（被通知后拿到 NDJSON item，然后处理并写 conclusion 到同一条目）。",
+        "3. 只想看当前待处理：`watch --once --json`（只读，不推进基线）。",
+        "4. 需要 UI/浏览器拉数据：`python pokechat.py up --json`（服务会常驻，用 Ctrl+C 停）。",
+        "5. 想让 AI 全自动常驻处理（不推荐默认）：`up --agent auto --json`。",
+        "6. 处理完一条后：把 conclusion 写回同一条 JSON（或 POST /api/feedback/<id>/conclusion），然后重新挂 watch。",
+        "7. 任何参数不确定：`python pokechat.py schema --json` 或 `python pokechat.py <cmd> --help`。",
+    ],
+    "related": {
+        "agents": "AGENTS.md",
+        "docs": [DOCS_CLI, "README.md", "docs/integration-web.md", "docs/integration-flutter.md"],
+    },
+}
+
+
+def _schema_payload(command: str | None = None) -> dict:
+    import copy
+
+    spec = copy.deepcopy(CLI_SPEC)
+    if command:
+        if command not in spec["commands"]:
+            raise PokeChatError(
+                "USAGE",
+                "未知命令：%s" % command,
+                hint="可用命令：%s" % ", ".join(spec["commands"]),
+                next_cmd="python pokechat.py schema --json",
+                exit_code=EXIT_USAGE,
+            )
+        spec["commands"] = {command: spec["commands"][command]}
+    return spec
+
+
+def _render_schema_markdown(spec: dict) -> str:
+    lines = [
+        "# PokeChat CLI 契约（自动生成）",
+        "",
+        "> 由 `python pokechat.py schema --format markdown` 生成；改 CLI 时重新生成，不要手改。",
+        "",
+        spec["summary"],
+        "",
+        spec["description"],
+        "",
+        "## 机器可读输出",
+        "",
+        "- 开关：`--json`（任意子命令）或环境变量 `POKECHAT_JSON=1`",
+        "- stdout：数据（JSON / NDJSON）；stderr：日志/进度/警告",
+        "- 失败信封：`{ok:false, code, message, hint, next, retryable, exitCode, docs}`",
+        "",
+        "## 退出码",
+        "",
+        "| 码 | 含义 |",
+        "|---|---|",
+    ]
+    for code, meaning in spec["exitCodes"].items():
+        lines.append("| %s | %s |" % (code, meaning))
+    lines += ["", "## 快速开始", ""]
+    for item in spec["quickstart"]:
+        lines.append("- `%s`" % item)
+    lines += ["", "## Agent 决策树", ""]
+    for item in spec["agentDecisionTree"]:
+        lines.append("- " + item)
+    lines += ["", "## 命令", ""]
+    for name, cmd in spec["commands"].items():
+        lines += [
+            "### `%s`" % name,
+            "",
+            "**用途**：%s" % cmd["summary"],
+            "",
+            "**什么时候用**：%s" % cmd.get("whenToUse", ""),
+            "",
+            "**副作用**：%s" % cmd.get("sideEffects", ""),
+            "",
+            "**用法**：",
+            "",
+            "```bash",
+            cmd["usage"],
+            "```",
+            "",
+        ]
+        if cmd.get("preconditions"):
+            lines += ["**前置条件**：", ""]
+            for pre in cmd["preconditions"]:
+                lines.append("- " + pre)
+            lines.append("")
+        params = cmd.get("parameters") or []
+        if params:
+            lines += ["**参数**：", "", "| 参数 | 类型 | 必填 | 默认 | 说明 |", "|---|---|---|---|---|"]
+            for param in params:
+                lines.append(
+                    "| `%s` | %s | %s | %s | %s |"
+                    % (
+                        param["name"],
+                        param["type"],
+                        "是" if param.get("required") else "否",
+                        param.get("default", "—"),
+                        param["description"],
+                    )
+                )
+            lines.append("")
+        output = cmd.get("output") or {}
+        lines += ["**输出**：", ""]
+        if output.get("format"):
+            lines.append("- 格式：`%s`" % output["format"])
+        for key in ("fields", "events", "formats", "itemFields"):
+            value = output.get(key)
+            if isinstance(value, dict):
+                lines.append("- %s：" % key)
+                for k, v in value.items():
+                    lines.append("  - `%s`：%s" % (k, v))
+            elif isinstance(value, str):
+                lines.append("- %s：%s" % (key, value))
+        lines.append("")
+        if cmd.get("examples"):
+            lines += ["**示例**：", "", "```bash"]
+            lines += list(cmd["examples"])
+            lines += ["```", ""]
+        if cmd.get("errors"):
+            lines += ["**错误码**：%s" % ", ".join(cmd["errors"]), ""]
+        if cmd.get("exitCodes"):
+            lines += ["**退出码**：", ""]
+            for code, meaning in cmd["exitCodes"].items():
+                lines.append("- `%s`：%s" % (code, meaning))
+            lines.append("")
+    lines += [
+        "## 相关文档",
+        "",
+        "- `AGENTS.md`：给 AI 的最短使用说明",
+        "- `docs/cli-contract.md`：本文件",
+        "- `README.md` / `docs/integration-web.md` / `docs/integration-flutter.md`：接入指南",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+# --------------------------------------------------------------------------- #
+# CLI 解析与入口
+# --------------------------------------------------------------------------- #
+class _CliParser(argparse.ArgumentParser):
+    """argparse 报错也按 CLI 契约走：--json 时输出结构化错误信封。"""
+
+    def error(self, message):  # noqa: D401 - argparse 约定
+        if _JSON_REQUESTED or _env_json_default():
+            PokeChatError(
+                "USAGE",
+                message,
+                hint="命令/参数不合法；用 `python pokechat.py schema --json` 查看完整定义",
+                next_cmd="python pokechat.py --help",
+                exit_code=EXIT_USAGE,
+            ).report(True)
+            raise SystemExit(EXIT_USAGE)
+        super().error(message)
+
+
+def _add_json_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="机器可读输出：stdout 只输出 JSON，日志走 stderr（等价 POKECHAT_JSON=1）",
     )
-    parser.add_argument("--config", default=None, help="配置文件路径（默认向上找 .pokechat.json）")
-    sub = parser.add_subparsers(dest="cmd")
 
-    serve = sub.add_parser("serve", help="只起 HTTP 服务")
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = _CliParser(
+        prog="pokechat.py",
+        description=(
+            "PokeChat 控制面 CLI：服务 / 收件箱 / 事件监听 / 可选 Agent / 自检。\n"
+            "AI 用法：优先加 --json；参数不确定时先跑 `python pokechat.py schema --json`。"
+        ),
+        epilog=(
+            "示例：python pokechat.py doctor --json | "
+            "python pokechat.py watch --json | "
+            "python pokechat.py schema --json"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--config", default=None, help="配置文件路径（默认向上找 .pokechat.json）"
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="全局机器可读输出（也可放在子命令后）",
+    )
+    parser.add_argument("--version", action="version", version="pokechat.py " + VERSION)
+    sub = parser.add_subparsers(dest="cmd", metavar="{init,serve,up,watch,doctor,schema}")
+
+    init = sub.add_parser("init", help="生成配置 / 数据目录 / prompt 模板")
+    init.add_argument("--dir", default=None, help="项目根目录（默认当前目录）")
+    init.add_argument("--force", action="store_true", help="覆盖已存在的配置")
+    _add_json_flag(init)
+
+    serve = sub.add_parser("serve", help="只起 HTTP 服务（UI 数据面）")
     serve.add_argument("--dir", default=None, help="数据目录")
-    serve.add_argument("--host", default=None)
-    serve.add_argument("--port", type=int, default=None)
+    serve.add_argument("--host", default=None, help="监听地址（默认 127.0.0.1）")
+    serve.add_argument("--port", type=int, default=None, help="端口（默认 8123）")
+    _add_json_flag(serve)
 
     up = sub.add_parser("up", help="起服务；--agent 时同时常驻处理（显式才开）")
     up.add_argument("--dir", default=None, help="数据目录")
-    up.add_argument("--host", default=None)
-    up.add_argument("--port", type=int, default=None)
+    up.add_argument("--host", default=None, help="监听地址")
+    up.add_argument("--port", type=int, default=None, help="端口")
     up.add_argument(
         "--agent",
         nargs="?",
@@ -1337,51 +2063,84 @@ def build_parser() -> argparse.ArgumentParser:
     )
     up.add_argument("--dry-run", action="store_true", help="只打印将执行的内容，不真正执行")
     up.add_argument("--once", action="store_true", help="只处理一轮 pending 后退出")
+    _add_json_flag(up)
 
-    watch = sub.add_parser("watch", help="事件监听：新反馈打印 JSON 后退出（通知信号）")
+    watch = sub.add_parser(
+        "watch", help="事件监听：新反馈打印后退出（退出=通知；推荐 --json）"
+    )
     watch.add_argument("--dir", default=None, help="收件箱目录（默认 dataDir）")
     watch.add_argument("--state", default=None, help="已见文件基线（默认按项目分开）")
     watch.add_argument("--interval", type=float, default=2.0, help="轮询间隔秒")
     watch.add_argument("--poll", action="store_true", help="强制轮询（Windows 建议）")
-    watch.add_argument("--once", action="store_true", help="只看一次就退出（调试）")
+    watch.add_argument(
+        "--timeout", type=float, default=None, help="阻塞模式最多等待 N 秒（超时返回 timedOut=true）"
+    )
+    watch.add_argument("--once", action="store_true", help="只报告当前 pending，不改基线")
+    _add_json_flag(watch)
 
     doctor = sub.add_parser("doctor", help="全链路自检")
-    doctor.add_argument("--dir", default=None)
-    doctor.add_argument("--json", action="store_true", help="输出 JSON（CI 用）")
+    doctor.add_argument("--dir", default=None, help="数据目录")
+    _add_json_flag(doctor)
 
-    init = sub.add_parser("init", help="生成配置 / 数据目录 / prompt 模板")
-    init.add_argument("--dir", default=None, help="项目根目录（默认当前目录）")
-    init.add_argument("--force", action="store_true", help="覆盖已存在的配置")
+    schema = sub.add_parser("schema", help="输出机器可读 CLI 规格（JSON/Markdown）")
+    schema.add_argument(
+        "--format", choices=["json", "markdown"], default="json", help="输出格式"
+    )
+    schema.add_argument("--command", default=None, help="只看某个命令的规格")
+    _add_json_flag(schema)
     return parser
 
 
 def main(argv=None) -> int:
+    global _JSON_REQUESTED
+    argv = list(sys.argv[1:] if argv is None else argv)
+    _JSON_REQUESTED = ("--json" in argv) or _env_json_default()
     parser = build_parser()
     args = parser.parse_args(argv)
+    json_mode = json_requested(args)
+
     if not args.cmd:
+        if json_mode:
+            return _usage_error("缺少子命令", True)
         parser.print_help()
-        return 1
+        return EXIT_USAGE
 
-    if args.cmd == "init":
-        root = os.path.abspath(args.dir or os.getcwd())
-        config_path = args.config or os.path.join(root, CONFIG_NAME)
-        return init_project(root, config_path, force=args.force)
+    try:
+        if args.cmd == "schema":
+            return cmd_schema(args)
+        if args.cmd == "init":
+            root = os.path.abspath(args.dir or os.getcwd())
+            config_path = args.config or os.path.join(root, CONFIG_NAME)
+            result = init_project(root, config_path, force=args.force, quiet=json_mode)
+            if json_mode:
+                _emit(result)
+            return EXIT_OK
 
-    data_dir = getattr(args, "dir", None)
-    port = getattr(args, "port", None)
-    cfg = resolve_config(args.config, data_dir=data_dir, port=port)
-
-    if args.cmd == "serve":
-        return cmd_serve(cfg, getattr(args, "host", None), port)
-    if args.cmd == "up":
-        cfg["server"]["host"] = getattr(args, "host", None) or cfg["server"]["host"]
-        return cmd_up(cfg, args)
-    if args.cmd == "watch":
-        return cmd_watch(cfg, args)
-    if args.cmd == "doctor":
-        return cmd_doctor(cfg, args)
-    parser.print_help()
-    return 1
+        data_dir = getattr(args, "dir", None)
+        port = getattr(args, "port", None)
+        cfg = resolve_config(args.config, data_dir=data_dir, port=port)
+        if args.cmd == "serve":
+            return cmd_serve(cfg, getattr(args, "host", None), port, json_mode)
+        if args.cmd == "up":
+            cfg["server"]["host"] = getattr(args, "host", None) or cfg["server"]["host"]
+            return cmd_up(cfg, args, json_mode)
+        if args.cmd == "watch":
+            return cmd_watch(cfg, args, json_mode)
+        if args.cmd == "doctor":
+            return cmd_doctor(cfg, args, json_mode)
+        return _usage_error("未知子命令：%s" % args.cmd, json_mode)
+    except PokeChatError as err:
+        return err.report(json_mode)
+    except KeyboardInterrupt:
+        return 130
+    except OSError as exc:
+        return PokeChatError(
+            "ENV_IO",
+            "系统/网络错误：%r" % (exc,),
+            hint="检查目录权限 / 端口占用 / 磁盘空间",
+            retryable=True,
+            exit_code=EXIT_ENV,
+        ).report(json_mode)
 
 
 if __name__ == "__main__":

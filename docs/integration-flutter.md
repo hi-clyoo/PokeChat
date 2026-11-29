@@ -74,10 +74,15 @@ Dart 侧解析顺序（`PokeStore.resolveDefaultDataDir()`）：
 Python 侧 `flutter/watch.py` 用同一顺序，另有 `--dir` 显式覆盖：
 
 ```bash
-python flutter/watch.py            # 等新反馈 → 打印 JSON → 退出（通知信号）
+python flutter/watch.py            # 等新反馈 → stdout 打 NDJSON → 退出（通知信号）
 python flutter/watch.py --once     # 只看当前 pending，不动基线
 python flutter/watch.py --dir data # 显式指定收件箱
 ```
+
+> **AI 用法（CLI 契约，无 MCP）**：Flutter 版收件箱是 `data/inbox/`，所以处理端用
+> `python flutter/watch.py`（stdout 纯 NDJSON，人类描述在 stderr）；或者用统一控制面
+> `python pokechat.py watch --dir data/inbox --json`（同样拿 NDJSON、支持 `--timeout`）。
+> 命令规格见 `python pokechat.py schema --json`，最短说明见 [AGENTS.md](../AGENTS.md)。
 
 ## 5. 桥协议（与 §3.3 的差异，联调时按这个）
 

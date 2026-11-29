@@ -43,21 +43,59 @@
           var wrap = document.querySelector("[data-pokechat]");
           result.noteDomVisible = !!(noteEl && !noteEl.classList.contains("hidden"));
           result.launcherDomHidden = !!(wrap && wrap.style.display === "none");
+          function opaque(css) {
+            var m = /rgba?\(\s*(\d+)[,\s]+(\d+)[,\s]+(\d+)(?:[,\s/]+([\d.]+))?/i.exec(css || "");
+            if (!m) return false;
+            return (m[4] === undefined ? 1 : parseFloat(m[4])) >= 1;
+          }
+          // 弹窗必须：实心不透明、无渐变玻璃、无圆角留缝（= 不再露出宿主深色方框）
+          var noteCard = noteEl && noteEl.querySelector(":scope > div");
+          var noteCss = noteCard ? getComputedStyle(noteCard) : null;
+          result.noteStyle = noteCss ? {
+            bg: noteCss.backgroundColor,
+            bgImage: noteCss.backgroundImage,
+            radius: noteCss.borderRadius,
+            blur: noteCss.backdropFilter
+          } : null;
+          result.noteOpaque = opaque(result.noteStyle && result.noteStyle.bg);
+          result.noteNoBox = !!(result.noteStyle &&
+            result.noteStyle.bgImage === "none" && result.noteStyle.radius === "0px");
           // 点取消 → 应回 launcher 容器
           var cancel = noteEl && noteEl.querySelector("[data-pc-cancel]");
           if (cancel) cancel.click();
           setTimeout(function () {
             var lr2 = lastRect("launcher");
             result.backToLauncher = !!(lr2 && lr2.visible);
-            result.pass = result.errors.length === 0 &&
-              result.launcher && result.launcher.visible &&
-              Math.round(result.launcher.rect[0]) === 16 &&
-              Math.round(result.launcher.rect[1]) === 680 &&
-              Math.round(result.launcher.rect[2]) === 164 &&
-              result.note && result.note.visible &&
-              Math.round(result.note.rect[2]) === 672 &&
-              result.noteDomVisible && result.launcherDomHidden && result.backToLauncher;
-            document.getElementById("result").textContent = JSON.stringify(result);
+            // 再开一次对话面板，同样断言实心/无方框，然后关掉
+            var qb = document.querySelector("[data-pokechat] .pc-btn-primary");
+            if (qb) qb.click();
+            setTimeout(function () {
+              var qEl = document.querySelector("[data-pokechat='queue']");
+              var qCard = qEl && qEl.querySelector(":scope > div");
+              var qCss = qCard ? getComputedStyle(qCard) : null;
+              result.panelStyle = qCss ? {
+                bg: qCss.backgroundColor,
+                bgImage: qCss.backgroundImage,
+                radius: qCss.borderRadius
+              } : null;
+              result.panelOpaque = opaque(result.panelStyle && result.panelStyle.bg);
+              result.panelNoBox = !!(result.panelStyle &&
+                result.panelStyle.bgImage === "none" && result.panelStyle.radius === "0px");
+              var closeBtn = qEl && qEl.querySelector("[data-pc-dlg-close]");
+              if (closeBtn) closeBtn.click();
+              result.pass = result.errors.length === 0 &&
+                result.launcher && result.launcher.visible &&
+                Math.round(result.launcher.rect[0]) === 16 &&
+                Math.round(result.launcher.rect[1]) === 680 &&
+                Math.round(result.launcher.rect[2]) === 164 &&
+                result.note && result.note.visible &&
+                Math.round(result.note.rect[2]) === 672 &&
+                result.noteDomVisible && result.launcherDomHidden &&
+                result.backToLauncher &&
+                result.noteOpaque && result.noteNoBox &&
+                result.panelOpaque && result.panelNoBox;
+              document.getElementById("result").textContent = JSON.stringify(result);
+            }, 200);
           }, 150);
         }, 150);
       }, 250);

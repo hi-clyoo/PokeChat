@@ -157,7 +157,7 @@ python pokechat.py doctor    # 自检：配置 / 数据目录 / 服务 / Agent /
 > `server.py` 仍然保留并可用，但它是旧后端（缺 `PUT` 编辑接口、不读 `.pokechat.json`）；
 > 新项目请用 `pokechat.py`，接口向后兼容。
 
-## 🤖 启动处理端（AI 由你主动启动）
+## 🤖 启动处理端（AI 由你主动启动；CLI 契约，无 MCP）
 
 PokeChat 前端 + 控制面只负责「收集反馈」。**处理端永远由用户主动启动**——
 `pokechat.py up` 默认不探测、不运行任何 AI，反馈安静地躺在收件箱里等你处理。
@@ -165,20 +165,27 @@ PokeChat 前端 + 控制面只负责「收集反馈」。**处理端永远由用
 **主路径：在你自己的 AI 会话里挂 `watch`**（事件驱动，脚本「退出」= 通知信号）：
 
 ```bash
-python pokechat.py watch             # 有新反馈 → 打印 JSON → 退出（会话被唤醒去处理）
-python pokechat.py watch --once      # 调试：只看当前 pending，不推进基线
-python pokechat.py watch --dir data  # 指定收件箱目录
+python pokechat.py watch --json              # 有新反馈 → NDJSON item → 退出（会话被唤醒）
+python pokechat.py watch --once --json       # 只读：当前 pending，不推进基线
+python pokechat.py watch --timeout 30 --json # 最多等 30s，超时返回 timedOut=true
 ```
 
-处理流程：打印的 JSON 里带 `path / selector / name / text / note` → 改代码或回答 →
+**给 AI 的调用契约（CLI 优先，暂不提供 MCP）**：
+
+- 机器可读规格：`python pokechat.py schema --json`（每个命令的参数、输出、错误码、退出码）；
+- 任意命令加 `--json`（或 `POKECHAT_JSON=1`）：stdout 只输出 JSON/NDJSON，日志走 stderr；
+- 失败统一返回 `{ok:false, code, message, hint, next, retryable, exitCode}`，按 `next` 自愈；
+- 最短使用说明见 [AGENTS.md](AGENTS.md)，完整契约见 [docs/cli-contract.md](docs/cli-contract.md)。
+
+处理流程：`watch --json` 拿到 `path / selector / name / text / note` → 改代码或回答 →
 把 `conclusion` 写回同一条反馈（或 `POST /api/feedback/<id>/conclusion`）→ 面板 10s 内显示。
 
 **可选：让控制面常驻处理**（显式开启才会执行，默认关闭）：
 
 ```bash
-python pokechat.py up --agent auto                          # 探测 claude/codex/dsh
-python pokechat.py up --agent "claude -p --permission-mode acceptEdits"
-python pokechat.py up --agent "python my_agent.py" --dry-run  # 只打印将执行的内容
+python pokechat.py up --agent auto --json                           # 探测 claude/codex/dsh
+python pokechat.py up --agent "claude -p --permission-mode acceptEdits" --json
+python pokechat.py up --agent "python my_agent.py" --dry-run --once --json
 ```
 
 > 不启动处理端 = 只有收集没有回复，这是设计如此。`scripts/watch.py` 是旧入口，
@@ -313,11 +320,13 @@ PokeChat 只是消费者之一。接入项目建议遵循：
 
 PokeChat 只负责「收集反馈」；**处理端由用户主动启动**：
 
-**A. 事件监听（推荐）：`python pokechat.py watch`**
+**A. 事件监听（推荐）：`python pokechat.py watch --json`**
 
-放在你自己的 AI 会话里当后台任务：脚本「发现新反馈 → 打印 JSON → 退出」，
+放在你自己的 AI 会话里当后台任务：脚本「发现新反馈 → 输出 NDJSON → 退出」，
 **退出本身就是通知信号**；处理完把结论写回同一条反馈即可。
+`--once --json` 只读查看待处理，`--timeout N --json` 最多等 N 秒。
 旧入口 `scripts/watch.py` 语义相同，仍可用。
+完整的命令/参数/输出/错误/退出码见 `python pokechat.py schema --json`。
 
 **B. 常驻处理（显式开启）：`python pokechat.py up --agent <命令>`**
 
@@ -408,7 +417,7 @@ prompt 模板是 `.pokechat.prompt.md`（可改，含组件路径 / 选择器 / 
 | `agent.timeoutSec` / `agent.retries` | `600` / `1` | 单条处理的超时与重试 |
 
 环境变量：`POKECHAT_DIR` / `POKECHAT_PORT` / `POKECHAT_AGENT` / `POKECHAT_AGENT_MODE` /
-`POKECHAT_API_KEY` / `POKECHAT_ENABLED`。
+`POKECHAT_API_KEY` / `POKECHAT_ENABLED` / `POKECHAT_JSON`（=1 时命令默认机器可读输出）。
 
 ### 客户端 `PokeChat.init()` 选项
 
@@ -424,10 +433,10 @@ prompt 模板是 `.pokechat.prompt.md`（可改，含组件路径 / 选择器 / 
 
 ```bash
 python pokechat.py doctor                        # 配置 / 数据目录 / 服务 / Agent / 客户端
-python -m unittest discover -s tests -v          # 控制面单元 + HTTP 集成（21 条）
-python tests/web/run_smoke.py                    # headless Chrome 真实浏览器冒烟
+python -m unittest discover -s tests -v          # 控制面 + CLI 契约 + HTTP 集成（35 条）
+python tests/web/run_smoke.py                    # headless Chrome 真实浏览器冒烟（7 场景）
 cargo test --manifest-path rust/Cargo.toml       # Rust 核心库
-cd flutter && flutter test                       # Flutter 包
+cd flutter && flutter test                       # Flutter 包（30 条）
 ```
 
 ## 📦 目录结构
@@ -436,21 +445,22 @@ cd flutter && flutter test                       # Flutter 包
 pokechat/
 ├── index.html            # Demo 页（由 pokechat.py 服务，也可直接打开）
 ├── pokechat.js           # 唯一 UI 实现（原生 JS，零依赖）
-├── pokechat.py           # 控制面：serve / watch / init / doctor / up --agent
+├── pokechat.py           # 控制面 CLI：init/serve/up/watch/doctor/schema（--json 契约）
+├── AGENTS.md             # 给 AI 的最短使用说明（CLI 优先，无 MCP）
 ├── server.py             # 旧后端（保留兼容；新项目用 pokechat.py）
 ├── .pokechat.json        # 项目配置（不写 = 全默认）
 ├── .pokechat.prompt.md   # 处理端 prompt 模板（可改）
 ├── scripts/
 │   └── watch.py          # 旧监听入口（语义同 pokechat.py watch）
-├── tests/                # Python 单测 + tests/web 浏览器冒烟
-├── docs/                 # 升级设计 + 接入文档
-├── flutter/              # Flutter 版（UI 统一为 JS + WebView，PoC 中）
+├── tests/                # Python 单测 + CLI 契约 + tests/web 浏览器冒烟
+├── docs/                 # 升级设计 + 接入文档 + cli-contract.md（自动生成）
+├── flutter/              # Flutter 版（UI 统一为 JS + WebView）
 │   ├── lib/              # package:pokechat
 │   └── example/          # 可直接 flutter run 的示例
 ├── rust/                 # Rust 版（核心库 + pokechat-webview PoC）
 │   ├── src/              # model / store / registry
 │   ├── tests/            # 集成测试
-│   └── pokechat-webview/ # wry WebView 容器 PoC（进行中）
+│   └── pokechat-webview/ # wry WebView 容器 PoC
 ├── data/                 # 运行时收件箱（pending → processing → done，git 忽略）
 ├── README.md
 └── LICENSE               # MIT
