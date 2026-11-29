@@ -6,9 +6,9 @@ import 'poke_models.dart';
 
 /// 原生拾取：在**活着的 Flutter 渲染树**上做命中测试，拿到点选元素。
 ///
-/// 这是 P0 里唯一保留的原生 UI 逻辑（§3.1 / §6.2）：WebView 只负责画 UI，
-/// 选中组件要靠宿主自己的渲染树。`PokeChatHost`（旧原生 UI）和 [PokeOverlay]
-/// （WebView 容器）共用这一份实现，避免两边漂移。
+/// 这是 Flutter 侧唯一保留的原生 UI 逻辑（§3.1 / §6.2）：WebView 只负责画 UI，
+/// 选中组件要靠宿主自己的渲染树；[PokeOverlay]（WebView 容器）用它做拾取。
+/// 原生自绘 UI 已删除，但命中测试/高亮绘制能力保持不变。
 ///
 /// 命中策略（沿用旧实现）：
 /// 1. 用 `BoxHitTestResult` 命中点下的 RenderObject 路径；

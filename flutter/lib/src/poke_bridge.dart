@@ -361,7 +361,7 @@ PokeMessage pokeMessageFromSubmitItem(
   );
 }
 
-/// 与 `PokeChatHost` 的旧 id 规则一致：`20261125-190312-482`。
+/// 条目 id 规则（与历史实现一致，便于按时间排序）：`20261125-190312-482`。
 String _stamp(DateTime time) {
   String two(int value) => value.toString().padLeft(2, '0');
   return '${time.year}${two(time.month)}${two(time.day)}-'

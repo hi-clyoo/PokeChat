@@ -5,10 +5,18 @@
 > ② 在仓库根跑一条 `python pokechat.py up`，
 > 点选 → 备注 → AI 处理 → 回复的闭环就和本仓库 100% 一致。
 > 配置只在「要偏离默认」时才出现。
+>
+> **当前状态（2026-11-29 滚动）**：P0 闭环 + UI 单源已完成（Web / Flutter / Rust 三端跑通）；
+> CLI 契约（`schema --json` / `--json` / 结构化错误）已完成，**MCP 暂不做**；
+> Flutter 原生自绘 UI 已删除（仓库里只剩 JS UI）；
+> 未做：多 WebView 三面板常驻、移动端/macOS WebView 后端、Rust `PokeOverlay` 胶囊抽取。
 
 ---
 
 ## 1. 现状体检（实测）
+
+> 本节是升级**开工前**的快照（2026-11-26），保留作背景；当前实现状态见顶部「当前状态」
+> 与 §13 实施进度。
 
 ### 1.1 三端接入成本
 
@@ -289,7 +297,7 @@ pokechat.py（单文件，Python 标准库，无 pip 依赖）
 
 - **Flutter**：`PokeOverlay.auto(child:)` = `kDebugMode || const bool.fromEnvironment('POKECHAT_ENABLED')`。
   现状是「包本身不做环境判断、`enabled` 默认 `true`，由宿主用 `Config.ENABLE_POKE` 决定」；
-  升级后包内默认 dev-only，原生 UI（`PokeChatHost`）按 §6.2 直接删除，接入方无需自己写判断。
+  升级后包内默认 dev-only；原生 UI（`PokeChatHost`）已按 §6.2 删除（2026-11-29），接入方无需自己写判断。
 - **Rust**：`#[cfg(debug_assertions)]` 挂载 + optional feature `pokechat`；release 不启用 feature 时
   连 WebView 依赖都不编入（零体积、零开销）。
 - **Web**：`init()` 默认只在开发环境启用（`localhost` / `127.0.0.1` 或宿主 dev 变量），
@@ -375,18 +383,18 @@ inbox/<id>.json  ──claim──→  processing/<id>.json  ──conclusion─
 | **可选截图** | 页面已加载 html2canvas 时随反馈带上截图（缺失则跳过），对齐 Flutter |
 | **对外事件** | `onSend` / `onReply` / `onError` 回调，方便宿主集成 |
 
-### 6.2 Flutter（`flutter/`）—— 原生 UI 作废，换 WebView 容器（P0 PoC ✅）
+### 6.2 Flutter（`flutter/`）—— 原生 UI 已删除，WebView 容器（P0 完成 ✅）
 
 | 改动 | 说明 |
 |---|---|
-| **UI 退役** | `pokechat_host.dart` 原生 UI 待 P1 删除（已拍板不留 `ui:"native"` 降级）；拾取/高亮已抽为 `PokeElementPicker` / `PokeHighlightPainter` 与 `PokeOverlay` 共用，删 UI 不丢能力 |
+| **UI 退役** | ✅ **已删除（2026-11-29）**：`pokechat_host.dart`（836 行原生 UI）与 `pokechat_host_test.dart` 移出仓库；example 内联 PoC UI（309 行）一并删除，离线改为「提示 + 重新连接」。拾取/高亮保留在 `PokeElementPicker` / `PokeHighlightPainter`，供 `PokeOverlay` 复用 |
 | **`PokeOverlay` widget**（已实现） | `PokeOverlay(ports:{surface: port})` 或 `PokeOverlay.shared(port:..., store:..., child:...)`；`PokeOverlay.defaultEnabled` = `kDebugMode` 或 `POKECHAT_ENABLED` |
 | **拾取保留** | 复用 `PokeElementPicker`（`BoxHitTestResult` + `Semantics`）；`pick.start` 时 `Offstage` 隐藏 WebView（不卸载），原生全屏接管，命中后回 `pick.selected` 再恢复 |
 | **WebView 插件（实测定案）** | **Windows：`webview_flutter_windows 1.3.1`**（WebView2 离屏合成进 Flutter 纹理，无 airspace 问题）→ `flutter build windows --debug` 成功、运行时拉起 WebView2；移动端/macOS 后端 P1 再接官方 `webview_flutter` |
 | **桥实现** | `JavaScriptChannel`/webMessage → `PokeBridgeEvent.parse`；`runJavaScript` 注入 `PokeChat.receive(...)`；`ui.rect` 驱动 `Positioned.fromRect` |
 | **环境要求变化** | Flutter **>= 3.47** / Dart SDK **^3.13**；新增依赖 `material_ui ^1.11.1`（`flutter/material.dart` 自 3.47 起 deprecated） |
 | **修坑 C（已修）** | 数据目录：显式 > `POKECHAT_DIR` > 向上找 `.pokechat.json` 读 `dataDir` > 旧 `devtools/pokechat` 标记 > 本仓库 `flutter/watch.py` 标记 > `<cwd>/.pokechat`；`flutter/watch.py --dir` 同步 |
-| **验证证据** | `flutter analyze` 0 issue；`flutter test` **30 条全过**；Windows example 构建成功并冒烟拉起 WebView2 |
+| **验证证据** | `flutter analyze` 0 issue；`flutter test` **25 条全过**（删除原生 UI 测试后）；Windows example 构建成功并冒烟拉起 WebView2 |
 | **P1 待办** | 真实 `pokechat.js` 的 surface 模式联调；三面板常驻（多 WebView）；移动端后端；`PokeHttpStore` |
 
 ### 6.3 Rust（`rust/`）—— 不写 UI，只做容器（P0 PoC ✅）
@@ -513,7 +521,7 @@ Flutter 与 Rust 各走通「原生拾取 → JS UI」全链路（至少 Windows
 
 ### P1 — 单源 UI 落地
 
-- Flutter 原生 UI **直接删除**（已拍板，不留 `ui:"native"` 降级开关）；
+- Flutter 原生 UI **直接删除**（✅ 2026-11-29 已完成；不留 `ui:"native"` 降级开关）；
 - Rust `pokechat-webview` crate 化 + 跨平台矩阵补全；
 - Web Shadow DOM 隔离 + 主题 auto + 设置面板 + 可选截图 + 对外事件；
 - `PokeHttpStore`（Flutter 接 HTTP）、`/api/feedback/config`、`/status?since=`；
@@ -566,7 +574,7 @@ Flutter 与 Rust 各走通「原生拾取 → JS UI」全链路（至少 Windows
 - ~~Flutter Windows WebView 插件实机可用性~~ → ✅ **已验证通过**（2026-11-26：
   `webview_windows` 0.4 不支持 Dart 3、`webview_flutter` 不含 Windows；最终选
   **`webview_flutter_windows 1.3.1`**，`flutter build windows --debug` 成功且运行时拉起 WebView2；
-  `flutter analyze` 0 issue、30 条测试全过）
+  `flutter analyze` 0 issue、30 条测试全过（当时；原生 UI 删除后 25 条））
 - ~~Rust egui + `wry` 子窗口叠层的 z-order / 输入路由~~ → ✅ **已验证通过**（2026-11-26，
   `rust/pokechat-webview`：winit 与 egui/wgpu 两个宿主各 9/9 自检 PASS；子窗口 z-order 成立、
   输入整块归 WebView、`set_bounds` 精确、IPC 双向、事件循环不阻塞；见该目录 README 与实拍图）
@@ -593,9 +601,10 @@ Flutter 与 Rust 各走通「原生拾取 → JS UI」全链路（至少 Windows
 | `attachHost` 误判 HTTP 后端（Rust 验证发现） | ✅ 已修 | 原 `attachHost` 会把模块默认 `apiPrefix` 当显式后端 → `submit` POST 到控制面而非宿主；改为 `doInit({bridge})`，并加浏览器冒烟回归 `smoke-attach-host.html` |
 | 控制面健壮性（WebView 断开 / 端口冲突） | ✅ | WebView/浏览器强制断开不再刷 `ConnectionResetError` traceback（`_Server.handle_error` 静默 + 主循环异常明确记录）；新增「半截请求 + RST 后服务仍存活」回归测试；清理残留 daemon；8123 被其它项目实例占用时用 `POKECHAT_PORT` 切换（Flutter/Rust demo 均支持） |
 | surface 模式弹窗观感（不透明 / 去底框） | ✅ | 备注卡与 💬 面板在宿主容器里改为**实心、贴满容器、无圆角留缝、无背景渐变**，宿主 WebView2 的不透明背景不再露出「深色方框」；浏览器冒烟新增样式断言（背景 alpha=1 / background-image none / radius 0）；实拍 [备注卡](p1-surface-opaque-note.png) / [💬 面板](p1-surface-opaque-panel.png) |
-| Flutter WebView 容器 PoC | ✅ | `webview_flutter_windows 1.3.1`；`flutter analyze` 0 issue；**30 条测试全过**；Windows example 构建成功并冒烟拉起 WebView2；桥/拾取/矩形/单容器/焦点已实现 |
+| Flutter WebView 容器 PoC | ✅ | `webview_flutter_windows 1.3.1`；`flutter analyze` 0 issue；**25 条测试全过**；Windows example 构建成功并冒烟拉起 WebView2；桥/拾取/矩形/单容器/焦点已实现 |
+| **Flutter 原生 UI / 内联 PoC 删除（废弃方案清理）** | ✅ | 删除 `pokechat_host.dart`（836 行原生 UI）、`pokechat_host_test.dart`（5 条）、`example/lib/poke_ui_poc.dart`（309 行手写兜底 UI）；example 离线改为「未连接控制面」提示 + 「重新连接」（实机验证 online / offline / 重连三态）；`flutter analyze` 0 issue、**25 条测试全过**、example 构建成功 |
 | JS surface 模式（原版 UI 进单容器 WebView） | ✅ | 宿主下发 `config.viewport` 自动切 surface 模式；`tests/web/run_smoke.py` **7 个场景 PASS**（surface：launcher 宿主坐标 / pick.selected → note 容器 / 取消回 launcher；另含 attach-host 回归） |
-| Flutter 接真实 `pokechat.js` | ✅ | example 加载 `http://127.0.0.1:8123/embed.html`（控制面提供），窗口实拍就是原版 UI：[launcher](p0-flutter-real-js-launcher.png) / [备注卡](p0-flutter-real-js-note.png)；连不上控制面自动退回内联 PoC |
+| Flutter 接真实 `pokechat.js` | ✅ | example 加载控制面 `/embed.html`（默认 8123，`POKECHAT_PORT` 可配），窗口实拍就是原版 UI：[launcher](p0-flutter-real-js-launcher.png) / [备注卡](p0-flutter-real-js-note.png)；连不上控制面只显示提示+「重新连接」，不再有手写 PoC UI |
 | `.pokechat.prompt.md` 默认模板 | ✅ | 变量渲染 + agent 命令契约已实测 |
 | 接入文档（Web / Flutter） | ✅ | [integration-web.md](integration-web.md) / [integration-flutter.md](integration-flutter.md) |
 

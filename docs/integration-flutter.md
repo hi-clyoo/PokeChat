@@ -1,4 +1,4 @@
-# 60 秒接入 Flutter：PokeChat（P0 PoC 状态）
+# 60 秒接入 Flutter：PokeChat（P0 完成；UI 只有 JS 一份）
 
 > 目标形态：Flutter 不再维护自己的 UI，**用 WebView 承载同一份 `pokechat.js`**；
 > Flutter 只做三件事：WebView 容器、原生拾取、桥。
@@ -41,7 +41,7 @@ MaterialApp(
 - **端口可配**：默认 8123；若被别的 PokeChat 实例占用，起
   `python pokechat.py up --port 8127`，并给 Flutter 进程设置环境变量
   `POKECHAT_PORT=8127`（example 用它拼 embed/health URL）
-- `example` 会自动探测控制面：连不上时退回内联 PoC UI，保证离线也能演示桥与拾取
+- `example` 会自动探测控制面：连不上时显示「未连接控制面」提示 + 「重新连接」（不再退回手写 PoC UI）
 - `PokeOverlay.shared(...)` = **单容器模式**（一个 WebView 在 launcher/note/panel 之间移动，P0 默认）
 - 多 WebView 常驻（三面板同时可见）：`PokeOverlay(ports: {PokeSurface.launcher: portA, ...})`——P1
 - 想接 HTTP 后端：`store` 传 HTTP 实现（P1 的 `PokeHttpStore`）或不传，由 `PokeOverlay` 只做桥转发

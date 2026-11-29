@@ -15,6 +15,9 @@
 > 🤖 **让 AI 接入**：先把仓库交给你的 AI 并让它读 [AGENTS.md](AGENTS.md)；
 > 命令契约用 `python pokechat.py schema --json`，完整用法见下文「给 AI 的快速上手」。
 
+**文档导航**：[AI 用法](AGENTS.md) · [完整 CLI 契约](docs/cli-contract.md) · [升级设计](docs/upgrade-plan.md) ·
+[Web 接入](docs/integration-web.md) · [Flutter 接入](docs/integration-flutter.md) · [Rust 宿主](rust/pokechat-webview/README.md)
+
 ---
 
 ## ✨ 功能
@@ -55,19 +58,19 @@ MaterialApp(
 ```
 
 - **WebView UI = 原版 `pokechat.js`**（surface 模式：容器里只渲染当前面板、按宿主窗口算坐标），
-  Flutter 不再重写 UI；连不上控制面时 example 自动退回内联 PoC UI。
+  Flutter 不再重写 UI；连不上控制面时 example 只显示「未连接控制面」提示 + 「重新连接」按钮（不再退回手写 PoC UI）。
 - 验证图：[launcher](docs/p0-flutter-real-js-launcher.png) / [备注卡](docs/p0-flutter-real-js-note.png)。
 
 - **数据目录已对齐（修坑 C）**：显式 > `POKECHAT_DIR` > 向上找 `.pokechat.json` 的 `dataDir` >
   旧 `devtools/pokechat` 布局 > 本仓库 `flutter/watch.py` 标记 > `<cwd>/.pokechat`；
   `python flutter/watch.py --dir` 与 Dart 侧同一顺序。
 - **Windows 实测**：`webview_flutter_windows 1.3.1`（WebView2 离屏合成），
-  `flutter build windows --debug` 成功并冒烟拉起 WebView2；`flutter analyze` 0 issue、**30 条测试全过**。
+  `flutter build windows --debug` 成功并冒烟拉起 WebView2；`flutter analyze` 0 issue、**25 条测试全过**。
 - **dev-only**：`PokeOverlay.defaultEnabled` = `kDebugMode || --dart-define=POKECHAT_ENABLED=true`。
 - **环境要求提高**：Flutter >= 3.47 / Dart SDK ^3.13（`material_ui` 迁移），新增
   `webview_flutter_windows` 硬依赖（P1 改注入式）。
-- 旧的 `PokeChatHost` 原生 UI 仍是过渡形态，P1 删除（拾取/高亮已抽到
-  `PokeElementPicker` / `PokeHighlightPainter` 与 `PokeOverlay` 共用）。
+- 原生自绘 UI（旧 `PokeChatHost`）**已删除（2026-11-29）**：仓库里只剩 JS 一份 UI；
+  数据层 `PokeStore`、拾取/高亮 `PokeElementPicker` / `PokeHighlightPainter` 继续复用。
 - 示例：`cd flutter/example && flutter run -d windows`；测试：`cd flutter && flutter test`。
 
 ## 🦀 Rust 版本（`rust/`）
@@ -501,7 +504,7 @@ python pokechat.py doctor                        # 配置 / 数据目录 / 服�
 python -m unittest discover -s tests -v          # 控制面 + CLI 契约 + HTTP 集成（35 条）
 python tests/web/run_smoke.py                    # headless Chrome 真实浏览器冒烟（7 场景）
 cargo test --manifest-path rust/Cargo.toml       # Rust 核心库
-cd flutter && flutter test                       # Flutter 包（30 条）
+cd flutter && flutter test                       # Flutter 包（25 条）
 ```
 
 ## 📦 目录结构
